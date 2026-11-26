@@ -1,0 +1,24 @@
+# caches and outputs written next to .acc files
+.accelotl/
+exports/
+results/
+demo/
+*.tmp
+__pycache__/
+
+# the runner's build directory
+runner/build/
+
+# GUI tests: node modules and their throwaway work files
+tests/ui/work/
+tests/ui/node_modules/
+tests/ui/package-lock.json
+
+# machine-specific settings (see README) and a local virtual environment
+acc.local
+.venv
+
+# CAD files dropped into the top folder
+/*.step
+/*.stp
+/*.stl

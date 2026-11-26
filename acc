@@ -1,0 +1,15 @@
+#!/bin/sh
+# Accelotl launcher:  ./acc gui my.acc   (./acc -h lists the commands)
+# Machine-specific settings (which Python, where Geant4 is) can go into ./acc.local, e.g.
+#   ACCELOTL_PYTHON=/path/to/venv/bin/python
+#   ACCELOTL_GEANT4_CONFIG=/path/to/geant4/bin/geant4-config
+# Python: $ACCELOTL_PYTHON, else ./.venv, else python3.
+here=$(cd "$(dirname "$0")" && pwd)
+[ -f "$here/acc.local" ] && . "$here/acc.local" && export ACCELOTL_PYTHON ACCELOTL_GEANT4_CONFIG ACCELOTL_ACCRUN ACCELOTL_CAD_COMMAND 2>/dev/null
+for py in "$ACCELOTL_PYTHON" "$here/.venv/bin/python" python3; do
+    if [ -n "$py" ] && command -v "$py" >/dev/null 2>&1; then
+        PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m accelotl "$@"
+    fi
+done
+echo "acc: no Python found (set ACCELOTL_PYTHON in acc.local)" >&2
+exit 1

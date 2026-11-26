@@ -1,0 +1,159 @@
+"""Unit tests that need only the standard library (no OpenCASCADE).
+
+    python3 -m unittest discover -s tests -v
+"""
+import math
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from accelotl import cad, compiler, edits, expr, geom, syntax  # noqa: E402
+
+
+class Syntax(unittest.TestCase):
+    def test_spans_comments_continuation_quotes(self):
+        text = 'part a box size=1,2,3 \\\n   rotation=Y(-42.3),Z(1)  # comment\nimport "dir with space/f.step" name=x\n'
+        st, d = syntax.parse(text)
+        self.assertEqual(d, [])
+        self.assertEqual([s.command for s in st], ["part", "import"])
+        a = st[0].get("rotation")
+        self.assertEqual(text[a.vstart:a.vend], "Y(-42.3),Z(1)")
+        self.assertEqual((st[0].line, st[0].end_line), (1, 2))
+        self.assertEqual(st[1].positional[0].value, "dir with space/f.step")
+
+    def test_unterminated_quote(self):
+        _, d = syntax.parse('import "oops\n')
+        self.assertEqual(d[0].severity, "error")
+
+
+class Expressions(unittest.TestCase):
+    def test_params_units_functions(self):
+        p = {"L": "100", "phi": "30"}
+        self.assertEqual(expr.evaluate("$L*2.5", p), 250.0)
+        self.assertAlmostEqual(expr.evaluate("${L}*cosd($phi)", p), 100 * math.cos(math.radians(30)))
+        self.assertEqual(expr.evaluate("1.5*m + 2*cm", p), 1520.0)
+        self.assertEqual(expr.evaluate("2^3", p), 8.0)
+        self.assertEqual(expr.vector("1, atan2d(1,1), $L", p), [1.0, 45.0, 100.0])
+
+    def test_rejects_code_and_unknowns(self):
+        for bad in ("__import__('os')", "$nope", "foo", "1/0", "open(1)"):
+            with self.assertRaises(expr.ExprError):
+                expr.evaluate(bad, {})
+
+    def test_fmt_roundtrips(self):
+        for x in (0.1 + 0.2, 42.871, 1e-7, -3.0):
+            self.assertEqual(float(expr.fmt(x)), x)
+
+
+class Geometry(unittest.TestCase):
+    def test_rotation_convention_and_decomposition(self):
+        ops = [("Y", -37.5), ("Z", 12.25), ("X", -3.75)]
+        R = geom.rotation_matrix(ops)
+        # Y first, then Z, then X, about the fixed axes: R = Rx(c) Rz(b) Ry(a), written out
+        a, b, c = (math.radians(x) for x in (-37.5, 12.25, -3.75))
+        Ry = [[math.cos(a), 0, math.sin(a)], [0, 1, 0], [-math.sin(a), 0, math.cos(a)]]
+        Rz = [[math.cos(b), -math.sin(b), 0], [math.sin(b), math.cos(b), 0], [0, 0, 1]]
+        Rx = [[1, 0, 0], [0, math.cos(c), -math.sin(c)], [0, math.sin(c), math.cos(c)]]
+        mm = lambda A, B: [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+        ref = [x for row in mm(Rx, mm(Rz, Ry)) for x in row]
+        for x, y in zip(R, ref):
+            self.assertAlmostEqual(x, y, places=12)
+        R2 = geom.rotation_matrix(expr.rotation_ops(geom.rotation_string(R), {}))
+        for a, b in zip(R, R2):
+            self.assertAlmostEqual(a, b, places=10)
+
+    def test_transform_inverse(self):
+        T = geom.Transform(geom.rotation_matrix([("X", 30), ("Z", 70)]), (1, 2, 3))
+        p = (4.0, -5.0, 6.0)
+        q = T.inverse().apply(T.apply(p))
+        for a, b in zip(p, q):
+            self.assertAlmostEqual(a, b, places=12)
+
+
+class Stl(unittest.TestCase):
+    def test_write_read_cube(self):
+        pts = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        idx = {p: i for i, p in enumerate(pts)}
+        q = lambda *c: [idx[p] for p in c]
+        quads = [q((0, 0, 0), (0, 1, 0), (1, 1, 0), (1, 0, 0)), q((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)),
+                 q((0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)), q((0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0)),
+                 q((0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)), q((1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1))]
+        tris = [t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))]
+        m = cad.weld(pts, tris)
+        self.assertAlmostEqual(m.volume(), 1.0)
+        self.assertTrue(m.watertight())
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "c.stl")
+            cad.write_stl(f, [(m, geom.Transform(t=(10, 0, 0)))])
+            m2 = cad.read_stl(f, scale=10.0)          # e.g. a file in cm
+            self.assertAlmostEqual(m2.volume(), 1000.0, places=3)
+            self.assertTrue(m2.watertight())
+
+
+SRC = """# test
+param L=100
+world material=G4_Galactic
+material Scint density=1.032 elements=C:9,H:10
+part plate box size=60,150,0.05 material=Scint position=0,0,$L*2.5 rotation=Y(-37.5)
+part pipe tubs rIn=10 rOut=12 length=$L material=G4_Al
+virtualdetector vd tubs rOut=42 length=0.01
+"""
+
+
+class CompileAndEdit(unittest.TestCase):
+    def compile(self, text):
+        return compiler.compile_text(text, "/tmp/x.acc")
+
+    def test_compile(self):
+        m = self.compile(SRC)
+        self.assertEqual([d.message for d in m.diagnostics if d.severity == "error"], [])
+        plate = next(p for p in m.placements if p.id == "plate")
+        self.assertEqual(plate.transform.t, (0.0, 0.0, 250.0))
+        self.assertEqual(m.materials["Scint"]["elements"], [("C", 9.0), ("H", 10.0)])
+
+    def test_precision_rules(self):
+        m = self.compile(SRC.replace(" material=G4_Al", ""))
+        self.assertTrue(any("no material for pipe" in d.message for d in m.diagnostics if d.severity == "error"))
+        m = self.compile(SRC.replace("G4_Al", "G4_Aluminium"))
+        self.assertTrue(any("unknown material 'G4_Aluminium'" in d.message for d in m.diagnostics))
+        m = self.compile(SRC + "frobnicate x=1\n")
+        self.assertTrue(any("unknown command" in d.message for d in m.diagnostics))
+
+    def test_solid_keys_are_content_addressed(self):
+        a = next(p for p in self.compile(SRC).placements if p.id == "pipe").solid
+        b = next(p for p in self.compile(SRC.replace("L=100", "L=120")).placements if p.id == "pipe").solid
+        self.assertNotEqual(a, b)
+
+    def test_edits_keep_formatting_and_select_subsets(self):
+        m = self.compile(SRC)
+        sc = compiler.scene(m, "x.acc", "/tmp/x.acc")
+        idx = {p["id"]: p for p in sc["placements"]}
+        plate = idx["plate"]
+        ops = [{"op": "move", "target": "plate", "rotation": plate["rotation"], "position": [0, 5, 250]},
+               {"op": "set", "target": "pipe", "key": "material", "value": "G4_Cu"},
+               {"op": "set", "target": "pipe", "key": "enabled", "value": "0"}]
+        pr = edits.propose(SRC, ops, idx, m.params)
+        self.assertIn("replaces an expression", pr["changes"][0]["label"])
+        self.assertTrue(pr["after"].startswith("# test\n"))          # untouched lines stay
+        new = edits.accept(SRC, ops, [1, 2], idx, m.params)
+        self.assertIn("position=0,0,$L*2.5", new)                    # the dropped move left the expression alone
+        self.assertIn("length=$L material=G4_Cu enabled=0", new)
+        m2 = self.compile(new)
+        self.assertFalse(next(p for p in m2.placements if p.id == "pipe").enabled)
+
+    def test_move_roundtrip_through_text(self):
+        m = self.compile(SRC)
+        idx = {p["id"]: p for p in compiler.scene(m, "x", "x")["placements"]}
+        R = geom.rotation_matrix([("X", 12.5), ("Y", -3), ("Z", 77)])
+        new, _ = edits.apply_ops(SRC, [{"op": "move", "target": "plate", "rotation": list(R), "position": [1.25, -2, 3]}], idx, m.params)
+        p = next(p for p in self.compile(new).placements if p.id == "plate")
+        for a, b in zip(p.transform.R, R):
+            self.assertAlmostEqual(a, b, places=9)
+        self.assertEqual(p.transform.t, (1.25, -2.0, 3.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

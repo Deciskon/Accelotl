@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accelotl</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<div class="app" id="app">
+  <header class="top">
+    <div class="brand">Accelotl</div>
+    <div class="file" id="filePath"></div>
+    <nav class="tabs" role="tablist" aria-label="views">
+      <button type="button" role="tab" data-tab="cad" aria-selected="false">CAD<span class="dot" id="cadDot" hidden></span></button>
+      <button type="button" role="tab" data-tab="sim" aria-selected="true">Simulation</button>
+      <button type="button" role="tab" data-tab="code" aria-selected="false">Code<span class="dot" id="codeDot" hidden></span></button>
+    </nav>
+    <div class="status" id="status" title="show the diagnostics">loading…</div>
+    <button class="btn primary" id="saveBtn" type="button" hidden title="Ctrl+S">Save</button>
+    <button class="btn" id="themeBtn" type="button" title="theme: auto / light / dark">◐</button>
+  </header>
+  <main>
+    <!-- ================= Simulation ================= -->
+    <section class="tab" id="tab-sim">
+      <aside class="panel" id="simPanel">
+        <header><h1 id="title"></h1><p class="sub" id="subtitle"></p></header>
+        <section class="controls">
+          <div class="row"><p class="eyebrow">show</p><div class="seg" id="groups"></div></div>
+          <div class="row"><div class="seg"><button type="button" id="edges" aria-pressed="true">edges</button><button type="button" id="xray" aria-pressed="false">x-ray</button></div>
+            <button class="btn" id="home" type="button">home view</button><button class="btn" id="showHidden" type="button">show hidden</button></div>
+          <label class="slider">x-ray opacity <span class="v" id="vXray"></span><input type="range" id="xrayOpacity" min="5" max="100" step="5" value="25"></label>
+        </section>
+        <section class="controls" id="selBox" hidden>
+          <div class="row"><p class="eyebrow" style="margin:0">selected</p><span class="v" id="selName" style="word-break:break-all"></span></div>
+          <div class="selinfo" id="selInfo"></div>
+          <div class="row" id="selMulti" hidden><button class="btn sm" id="selHide2" type="button">hide</button><button class="btn sm" id="selIso2" type="button">isolate</button><button class="btn sm" id="selFly" type="button">fly to</button></div>
+          <div class="field"><span>material</span><button class="btn mat" id="selMaterial" type="button" title="Ctrl+Shift+Click a part in the view does the same"></button></div>
+          <div id="selPrim">
+            <div class="field"><span>position</span><input type="text" id="selPos" spellcheck="false" title="x,y,z in mm (expressions and $parameters allowed); Enter applies"></div>
+            <div class="field" style="margin-top:5px"><span>rotation</span><input type="text" id="selRot" spellcheck="false" title="X(a),Y(b),Z(c) in degrees; Enter applies"></div>
+          </div>
+          <div id="selCad">
+            <div class="field"><span>offset</span><input type="text" id="selOffset" spellcheck="false" title="dx,dy,dz in mm from the CAD placement; Enter applies"></div>
+            <div class="field" style="margin-top:5px"><span>rotate</span><input type="text" id="selRotate" spellcheck="false" title="extra rotation about the part's centre, X(a),Y(b),Z(c); Enter applies"></div>
+            <div class="field" style="margin-top:5px"><span>geometry</span><select id="selMode" title="auto: exact primitive if recognised, else mesh"><option>auto</option><option>exact</option><option>mesh</option></select></div>
+            <div class="field" style="margin-top:5px"><span>tol (mm)</span><input type="text" id="selTol" spellcheck="false" title="tessellation tolerance for this part; Enter applies"></div>
+          </div>
+          <label style="font-size:12.5px"><input type="checkbox" id="selEnabled"> include in the simulation</label>
+          <label class="slider">view opacity <span class="v" id="vSelOpacity"></span><input type="range" id="selOpacity" min="0" max="100" step="5" value="100"></label>
+          <div class="row">
+            <button class="btn" id="moveBtn" type="button" title="G">move</button><button class="btn" id="rotateBtn" type="button" title="R">rotate</button>
+            <button class="btn" id="resetCad" type="button" title="remove the offset/rotation">back to CAD placement</button>
+            <button class="btn" id="selClear" type="button">deselect</button>
+          </div>
+        </section>
+        <section class="controls" id="runBox">
+          <div class="row"><p class="eyebrow" style="margin:0">Geant4</p><span class="v" id="runState"></span></div>
+          <div class="row">
+            <label class="mini" title="overrides run events= for this run (the file is not changed)">events <input type="text" id="runEvents" size="8" spellcheck="false"></label>
+            <label class="mini" title="overrides run threads= for this run">threads <input type="text" id="runThreads" size="3" spellcheck="false"></label>
+          </div>
+          <div class="row">
+            <button class="btn primary" id="runBtn" type="button">Run</button>
+            <button class="btn" id="checkBtn" type="button" title="build the geometry in Geant4 and look for overlapping volumes (no events)">Check geometry</button>
+            <button class="btn" id="stopBtn" type="button" hidden>Stop</button>
+            <button class="btn loud" id="buildBtn" type="button" hidden title="compile runner/ with CMake against Geant4">Build the runner</button>
+          </div>
+          <div class="bar" id="runBarBox" hidden><div id="runBar"></div></div>
+          <div class="selinfo" id="runInfo"></div>
+          <div id="ovBox" hidden>
+            <div class="row"><b id="ovTitle" style="font-size:12.5px"></b><label class="mini" style="margin-left:auto"><input type="checkbox" id="ovAll"> also below tolerance</label></div>
+            <div class="mlist" id="ovList"></div>
+          </div>
+          <label class="mini" id="trkRow" hidden><input type="checkbox" id="showTracks" checked> show the tracks of the first events (<span id="trkCount"></span>)</label>
+        </section>
+        <section class="controls" id="measureBox" hidden>
+          <div class="row"><p class="eyebrow" style="margin:0">measurements</p><span class="v" id="measureCount"></span><button class="btn sm" id="measureCopy" type="button" style="margin-left:auto">copy</button><button class="btn sm" id="measureClear" type="button">clear</button></div>
+          <div class="mlist" id="measureList"></div>
+        </section>
+        <section>
+          <p class="eyebrow">parts · Ctrl+click: add · Shift+click: range · Ctrl+Shift+click: material</p>
+          <div class="listbar">
+            <label title="select all parts (Ctrl+A)"><input type="checkbox" id="selAll"> all</label>
+            <span class="v" id="selCount"></span>
+            <span class="sp"></span>
+            <button class="btn sm" id="hideSel" type="button" title="H">hide selected</button>
+            <button class="btn sm" id="showSel" type="button">show selected</button>
+            <button class="btn sm" id="isoSel" type="button" title="I">isolate</button>
+            <button class="btn sm" id="showAll" type="button" title="Shift+H">show all</button>
+          </div>
+          <div class="list" id="list"></div>
+        </section>
+        <section><p class="eyebrow">parameters</p><div class="list" id="params" style="max-height:18vh"></div></section>
+        <section class="caption">
+          <p>Everything you change here (moving, rotating, material, geometry mode, excluding a part) becomes a pending change to the code. Nothing is written to the file until you review the changes in the Code tab and keep them. Hiding a part or changing its opacity only affects the view.</p>
+          <p>In the view: click selects, <kbd>Shift</kbd>+click adds/removes, <kbd>Ctrl</kbd>+click isolates a part (again, or on empty space: everything back), <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click sets the material (of the whole selection if the part is in it), double-click hides.</p>
+          <p><kbd>G</kbd> move · <kbd>R</kbd> rotate · <kbd>F</kbd> fly to · <kbd>H</kbd> hide · <kbd>I</kbd> isolate · <kbd>Ctrl</kbd>+<kbd>A</kbd> select all · <kbd>M</kbd> measure · <kbd>Esc</kbd> stop / close · right-click: section view.</p>
+          <p>Measurements use the exact CAD geometry: a click lands on the true surface (not the triangles); <kbd>Shift</kbd>+click snaps to the centre of a circular edge or the axis of a cylinder/cone, <kbd>Alt</kbd>+click takes the raw mesh point.</p>
+        </section>
+      </aside>
+      <div class="view" id="view">
+        <canvas id="c" tabindex="0"></canvas>
+        <div class="tools">
+          <button class="btn" id="toggle" type="button">◀ panel</button>
+          <div class="seg" id="measureModes" title="measure (exact CAD geometry)">
+            <button type="button" data-m="distance" aria-pressed="false" title="M">distance</button><button type="button" data-m="angle" aria-pressed="false">angle</button><button type="button" data-m="faces" aria-pressed="false" title="angle between two faces (normals) or axes">face angle</button><button type="button" data-m="size" aria-pressed="false">dimensions</button>
+          </div>
+        </div>
+        <div class="chip" id="isoChip" hidden><span id="isoText"></span><button class="btn sm" id="isoExit" type="button">show all again</button></div>
+        <div class="mhint" id="mhint" hidden></div>
+        <div class="banner" id="banner" hidden><span id="bannerText"></span><button class="btn" id="bannerReview" type="button">Review in the code</button></div>
+        <div class="gizmobar" id="gizmobar" hidden>
+          <span id="gizmoMode"></span>
+          <label>snap <select id="snap"><option value="0">off</option><option value="0.1">0.1 mm · 1°</option><option value="1" selected>1 mm · 5°</option><option value="10">10 mm · 15°</option></select></label>
+          <button class="btn" id="gizmoDone" type="button">done (Esc)</button>
+        </div>
+        <div class="hint">drag: orbit · wheel: zoom · right-drag: pan · click: select · <kbd>Shift</kbd>+click: add · <kbd>Ctrl</kbd>+click: isolate · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click: material · double-click: hide · right-click: section</div>
+        <div class="axes">global frame · mm</div>
+        <div class="info" id="info" hidden></div>
+        <div class="ctx" id="ctx" role="menu" hidden>
+          <button type="button" role="menuitem" id="ctxMove">move (G)</button>
+          <button type="button" role="menuitem" id="ctxRotate">rotate (R)</button>
+          <button type="button" role="menuitem" id="ctxMaterial">material…</button>
+          <button type="button" role="menuitem" id="ctxEnable">exclude from the simulation</button>
+          <button type="button" role="menuitem" id="ctxIsolate">isolate (Ctrl+click)</button>
+          <button type="button" role="menuitem" id="ctxHide">hide</button>
+          <hr id="ctxSep0">
+          <button type="button" role="menuitem" id="ctxEdit" hidden>edit section view</button>
+          <button type="button" role="menuitem" id="ctxSection">section view here</button>
+          <button type="button" role="menuitem" id="ctxFlip" hidden>flip section side</button>
+          <button type="button" role="menuitem" id="ctxSnap" hidden>snap section to nearest axis</button>
+          <button type="button" role="menuitem" id="ctxClose" hidden>close section view</button>
+        </div>
+        <div class="loading" id="loading" role="status" aria-live="polite"><div class="spin"></div><span id="loadingText">loading the geometry…</span></div>
+      </div>
+    </section>
+
+    <!-- ================= Code ================= -->
+    <section class="tab" id="tab-code" hidden>
+      <div class="code">
+        <div class="codebar">
+          <div class="seg" id="codeViews">
+            <button type="button" data-v="editor" aria-pressed="true">editor</button>
+            <button type="button" data-v="before" aria-pressed="false" disabled>before</button>
+            <button type="button" data-v="after" aria-pressed="false" disabled>after</button>
+          </div>
+          <span class="v" id="codeInfo"></span>
+        </div>
+        <div class="prompt" id="reviewPrompt" hidden>
+          <span class="msg" id="reviewMsg"></span>
+          <button class="btn loud" id="keepAll" type="button">Keep all changes</button>
+          <button class="btn" id="reviewOne" type="button">Review one by one</button>
+          <button class="btn" id="discardAll" type="button">Discard all</button>
+        </div>
+        <div class="codewrap" id="codewrap">
+          <div class="ed" id="editor"><div class="gutter" id="gutter"></div><div class="edcol"><pre class="hl" id="hl"></pre><textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label=".acc source"></textarea></div></div>
+          <div class="diff" id="diffView" hidden></div>
+        </div>
+        <div class="diags" id="diags"></div>
+      </div>
+    </section>
+
+    <!-- ================= CAD ================= -->
+    <section class="tab" id="tab-cad" hidden>
+      <div class="cad">
+        <div class="card">
+          <h2>Imported CAD files</h2>
+          <p>Accelotl measures every mesh against the exact CAD surface; the numbers below are measurements, not settings. <b>Pin</b> records the file's checksum in the code, so a changed CAD file is caught before it silently changes a simulation.</p>
+          <div style="overflow:auto"><table id="impTable"></table></div>
+        </div>
+        <div class="card" id="cadChange" hidden>
+          <h2 id="cadChangeTitle"></h2>
+          <p id="cadChangeText"></p>
+          <div style="overflow:auto;max-height:40vh"><table id="cadChangeTable"></table></div>
+          <div class="actions" style="margin-top:10px"><button class="btn loud" id="cadUseNew" type="button">Use the new version</button></div>
+        </div>
+        <div class="card">
+          <h2>Export the geometry as simulated</h2>
+          <p><b>STEP</b>: every part at its simulated placement, CAD parts with their exact shape. Open it in your CAD tool on top of the master model to see any difference. <b>STL</b>: the triangle meshes the simulation uses.</p>
+          <div class="actions"><button class="btn" id="expStep" type="button">Export STEP</button><button class="btn" id="expStl" type="button">Export STL</button></div>
+          <div class="exports" id="exports"></div>
+        </div>
+        <div class="card">
+          <h2>Your CAD tool</h2>
+          <p id="cadTool"></p>
+          <p>For an online tool such as Onshape, add the document link to the import line (<code>import file.step cad=https://cad.onshape.com/documents/…</code>); <b>Open in CAD</b> then opens it in the browser.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="modal" id="reviewModal" hidden role="dialog" aria-modal="true" aria-labelledby="rvTitle">
+  <div class="box">
+    <div class="eyebrow" id="rvTitle"></div>
+    <div class="label" id="rvLabel"></div>
+    <div class="diff" id="rvDiff"></div>
+    <div class="row">
+      <button class="btn" id="rvBack" type="button">back</button>
+      <button class="btn" id="rvCancel" type="button">cancel review</button>
+      <button class="btn" id="rvDrop" type="button">Discard this change</button>
+      <button class="btn loud" id="rvKeep" type="button">Keep this change</button>
+    </div>
+  </div>
+</div>
+<div class="picker" id="picker" hidden role="dialog" aria-label="material">
+  <p class="ttl" id="pickTitle"></p>
+  <input type="text" id="pickInput" placeholder="search materials (Enter: first match)" spellcheck="false">
+  <ul id="pickList"></ul>
+</div>
+<div class="toast" id="toast" hidden role="status"></div>
+
+<script>window.ACCELOTL_TOKEN = "__ACCELOTL_TOKEN__";</script>
+<script src="/ui/vendor/three.min.js"></script>
+<script src="/ui/vendor/OrbitControls.js"></script>
+<script src="/ui/vendor/TransformControls.js"></script>
+<script src="/ui/viewer.js"></script>
+<script src="/ui/app.js"></script>
+</body>
+</html>

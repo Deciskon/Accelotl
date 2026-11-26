@@ -1,0 +1,1345 @@
+// Accelotl GUI. Three tabs on one .acc file:
+//   Simulation: the 3D view (built by viewer.js from the compiled scene). Selection works like a file
+//               explorer (list: Ctrl+click adds, Shift+click selects a range; view: Shift+click adds,
+//               Ctrl+click isolates). Moving, rotating, material, geometry mode and exclusion become
+//               PENDING changes, previewed in the view. Measurements use the exact CAD geometry (server).
+//   Code:       the .acc source; pending changes are shown as Before / After with the changed lines
+//               highlighted, and are written to the file only when kept (all, or one by one);
+//   CAD:        imported files with their measured accuracy, change detection, pinning, exports.
+(function () {
+  "use strict";
+  const TOKEN = window.ACCELOTL_TOKEN;
+  const $ = id => document.getElementById(id);
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const num = (x, d = 4) => (Math.abs(x) < 10 ** -d / 2 ? 0 : +x.toFixed(d));
+  const f4 = x => num(x, 4).toFixed(4);
+
+  async function api(path, body) {
+    const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Accelotl-Token": TOKEN }, body: JSON.stringify(body) };
+    const r = await fetch(path, opt);
+    let data;
+    try { data = await r.json(); } catch (e) { data = { error: r.statusText }; }
+    if (!r.ok) { const e = new Error(data.error || r.statusText); e.status = r.status; throw e; }
+    return data;
+  }
+  let toastTimer = null;
+  function toast(msg, err) {
+    const t = $("toast"); t.textContent = msg; t.className = "toast" + (err ? " err" : ""); t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, err ? 8000 : 3500);
+  }
+  function store(key, value) { try { if (value === undefined) return localStorage.getItem(key); localStorage.setItem(key, value); } catch (e) { return null; } return null; }
+
+  const S = {
+    text: "", saved: "", mtime: null, path: "", config: {}, scene: null, solids: {},
+    pending: [], proposal: null, review: null,
+    sel: new Set(), primary: null, anchor: null, listOrder: [],          // selection (view state)
+    hidden: new Set(), isolated: null, opacity: new Map(), showHidden: false, collapsed: new Set(),
+    dirty: false, codeView: "editor", nist: null, compileSeq: 0, importChanged: new Set(), externalWarned: false, tab: "sim",
+  };
+  const dirtyBlock = () => { if (S.dirty) { toast("Save (Ctrl+S) or undo your code edits first: changes from the 3D view are computed against the saved file.", true); return true; } return false; };
+
+  // ============================================================ tabs
+  function setTab(name) {
+    for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", b.dataset.tab === name);
+    for (const t of ["sim", "code", "cad"]) $("tab-" + t).hidden = t !== name;
+    S.tab = name;
+    if (name === "sim") V.resize();
+    if (name === "code") renderCode();
+    if (name === "cad") renderCad();
+  }
+  for (const b of document.querySelectorAll(".tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
+
+  // ============================================================ 3D view
+  const V = { items: new Map(), geomCache: {}, built: null, first: true };
+  const FAR = 1e12;
+  const section = { active: false, handles: true, drag: null, justDragged: false };
+  function initView() {
+    const canvas = $("c");
+    const renderer = V.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.localClippingEnabled = true;
+    const scene = V.scene3 = new THREE.Scene();
+    const camera = V.camera = new THREE.PerspectiveCamera(38, 1, 0.05, 50000);
+    const controls = V.controls = new THREE.OrbitControls(camera, canvas); controls.enableDamping = true; controls.dampingFactor = 0.12;
+    renderer.setTransparentSort(G4BL.transparentSort(THREE, camera));
+    V.resize = () => { const w = canvas.clientWidth, h = canvas.clientHeight; if (!w || !h) return; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); };
+    new ResizeObserver(V.resize).observe(canvas);
+    section.plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), FAR);
+    section.pivot = new THREE.Vector3(); section.n = new THREE.Vector3(0, 0, 1); section.u = new THREE.Vector3(1, 0, 0); section.v = new THREE.Vector3(0, 1, 0);
+    V.clipPlanes = [section.plane];
+    V.capGroup = new THREE.Group(); V.capGroup.visible = false; scene.add(V.capGroup);
+    buildSectionGizmo();
+    V.proxy = new THREE.Object3D(); scene.add(V.proxy);
+    V.tc = new THREE.TransformControls(camera, canvas);
+    V.tc.setSpace("world"); V.tc.setSize(0.9);
+    V.tc.addEventListener("dragging-changed", e => { controls.enabled = !e.value; });
+    V.tc.addEventListener("mouseDown", gizmoDown);
+    V.tc.addEventListener("objectChange", gizmoChange);
+    V.tc.addEventListener("mouseUp", gizmoUp);
+    scene.add(V.tc);
+    MZ.group = new THREE.Group(); scene.add(MZ.group);
+    MZ.temp = new THREE.Group(); scene.add(MZ.temp);
+    applyTheme();
+    (function animate(now) {
+      requestAnimationFrame(animate); stepFlight(now || 0); controls.update(); sectionFrame(); measureFrame(); renderer.render(scene, camera);
+    })();
+    bindViewEvents();
+  }
+  const colors = () => ({ fg: css("--fg"), muted: css("--muted"), accent: css("--accent"), plane: css("--plane"), beam: css("--beam"), edge: css("--edge") });
+  function applyTheme() { if (V.scene3) V.scene3.background = new THREE.Color(css("--bg")); }
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+
+  function matrixOf(R, t) { return G4BL.matrix(THREE, R, t); }
+  function transformOf(d) { return matrixOf(d.rotation, d.position); }
+  function setItemMatrix(it, M) {
+    it.mesh.matrix.copy(M); it.mesh.matrixWorldNeedsUpdate = true;
+    if (it.edges) { it.edges.matrix.copy(M); it.edges.matrixWorldNeedsUpdate = true; }
+  }
+  function matToOp(m) { const e = m.elements; return { rotation: [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]], position: [e[12], e[13], e[14]] }; }
+  const realItem = it => (it && it.p && it.p.id !== undefined && V.items.get(it.p.id) === it && !it.marker ? it : null);
+
+  // the scene from the server: merge solids (content-addressed keys), rebuild the meshes, re-apply previews
+  function loadScene(sc) {
+    for (const k of Object.keys(sc.solids || {})) S.solids[k] = sc.solids[k];
+    const keep = new Set(sc.solid_keys || Object.keys(sc.solids || {}));
+    for (const k of Object.keys(S.solids)) if (!keep.has(k)) {
+      delete S.solids[k];
+      const g = V.geomCache[k]; if (g) { g.geometry.dispose(); if (g.edges) g.edges.dispose(); delete V.geomCache[k]; }
+    }
+    S.scene = Object.assign({}, sc, { solids: S.solids });
+    rebuild();
+    renderPanelStatic(); renderList(); showSelected(); renderStatus(); updatePendingUI(); updateIso();
+    if (S.tab === "cad") renderCad();
+    if (S.tab === "code") renderCode();
+  }
+  function rebuild() {
+    if (V.built) {
+      V.scene3.remove(V.built.group);
+      for (const it of V.built.items) { if (it.mesh && it.mesh.material) it.mesh.material.dispose(); if (it.edges) it.edges.material.dispose(); }
+      for (const l of V.built.extras.labels) { l.material.map.dispose(); l.material.dispose(); }
+    }
+    if (V.tc.object) stopGizmo();
+    V.built = G4BL.build(S.scene, THREE, { colors: colors(), cache: V.geomCache });
+    V.scene3.add(V.built.group);
+    V.items = new Map(V.built.items.filter(it => it.p.id !== undefined).map(it => [it.p.id, it]));
+    for (const it of V.built.items) if (it.mesh.geometry && !it.marker && !it.mesh.geometry.boundingBox) it.mesh.geometry.computeBoundingBox();
+    for (const op of S.pending) if (op.op === "move" && V.items.has(op.target)) setItemMatrix(V.items.get(op.target), matrixOf(op.rotation, op.position));
+    attachSection();
+    for (const id of [...S.sel]) if (!V.items.has(id)) S.sel.delete(id);
+    if (S.primary && !V.items.has(S.primary)) S.primary = S.sel.size ? [...S.sel].pop() : null;
+    if (S.isolated) { for (const id of [...S.isolated]) if (!V.items.has(id)) S.isolated.delete(id); if (!S.isolated.size) S.isolated = null; }
+    applyVisibility();
+    if (V.first) { V.first = false; V.camera.position.set(600, 400, -900); V.controls.target.set(0, 0, 0); home(true); }
+    paintAll();
+    $("loading").hidden = true;
+  }
+
+  // ---- visibility (view only): groups, hidden set, isolation
+  const GROUPS = { solids: "solids", detectors: "detectors", beams: "beams" };
+  const shown = { solids: true, detectors: true, beams: true };
+  let edgesOn = true, xray = false, xrayOpacity = 0.25;
+  const isVisible = p => {
+    const excluded = !effective(p, "enabled");
+    return (shown[p.group] !== false) && (!S.isolated || S.isolated.has(p.id)) && (S.showHidden || !S.hidden.has(p.id)) && (S.showHidden || !excluded || S.sel.has(p.id));
+  };
+  function applyVisibility() {
+    if (!V.built) return;
+    for (const it of V.built.items) {
+      const p = it.p;
+      if (p.id === undefined) continue;
+      const on = isVisible(p);
+      if (it.marker) it.marker.visible = on;
+      else { it.mesh.visible = on; if (it.edges) it.edges.visible = on && edgesOn; }
+      if (it.mesh && it.mesh.material && p.color && !it.marker) {
+        const own = S.opacity.has(p.id), a = own ? S.opacity.get(p.id) : p.color[3] * (effective(p, "enabled") ? 1 : 0.35);
+        G4BL.setOpacity(THREE, it, xray ? Math.min(a, xrayOpacity) : (section.active && !own ? 1 : a));
+      }
+    }
+    V.built.extras.beams.visible = shown.beams && !S.isolated;
+    sectionSync();
+  }
+  $("edges").addEventListener("click", () => { edgesOn = !edgesOn; $("edges").setAttribute("aria-pressed", edgesOn); applyVisibility(); });
+  $("xray").addEventListener("click", () => { xray = !xray; $("xray").setAttribute("aria-pressed", xray); applyVisibility(); });
+  $("xrayOpacity").addEventListener("input", () => { xrayOpacity = +$("xrayOpacity").value / 100; $("vXray").textContent = xrayOpacity.toFixed(2); applyVisibility(); });
+  $("vXray").textContent = xrayOpacity.toFixed(2);
+  $("showHidden").addEventListener("click", () => { S.showHidden = !S.showHidden; $("showHidden").textContent = S.showHidden ? "hide hidden" : "show hidden"; applyVisibility(); renderList(); });
+  for (const g in GROUPS) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = GROUPS[g]; b.setAttribute("aria-pressed", "true");
+    b.addEventListener("click", () => { shown[g] = !shown[g]; b.setAttribute("aria-pressed", shown[g]); applyVisibility(); });
+    $("groups").appendChild(b);
+  }
+  function setHidden(ids, hide) {
+    for (const id of ids) { if (hide) S.hidden.add(id); else S.hidden.delete(id); }
+    if (!hide && S.isolated) for (const id of ids) S.isolated.add(id);     // "show" while isolated: add them to the view
+    applyVisibility(); renderList(); updateIso();
+  }
+  function isolate(ids) {
+    S.isolated = ids && ids.length ? new Set(ids) : null;
+    applyVisibility(); renderList(); updateIso();
+    if (S.isolated) flyToItems([...S.isolated].map(id => V.items.get(id)).filter(Boolean));
+  }
+  function toggleIsolate(id) {   // Ctrl+click: isolate this part; Ctrl+click it again: back to the full view
+    if (S.isolated && S.isolated.size === 1 && S.isolated.has(id)) isolate(null); else isolate([id]);
+  }
+  function updateIso() {
+    const n = S.isolated ? S.isolated.size : 0;
+    $("isoChip").hidden = !n;
+    if (n) $("isoText").textContent = n === 1 ? `isolated: ${shortName(V.items.get([...S.isolated][0]))}` : `isolated: ${n} parts`;
+    updateSelBar();
+  }
+  $("isoExit").addEventListener("click", () => isolate(null));
+  const shortName = it => !it ? "" : it.p.cad ? it.p.id.slice(it.p.cad.import.length + 1).split("/").pop() : it.p.id;
+
+  // ---- camera
+  function fitDistance(hw, hh) { const t = Math.tan(V.camera.fov / 2 * Math.PI / 180); return Math.max(hh / t, hw / (t * V.camera.aspect)) * 1.15; }
+  const flight = { to: null };
+  function flyTo(pos, target, instant) {
+    if (instant) { V.camera.position.copy(pos); V.controls.target.copy(target); flight.to = null; return; }
+    flight.from = { pos: V.camera.position.clone(), target: V.controls.target.clone() }; flight.to = { pos, target }; flight.t0 = performance.now();
+  }
+  function stepFlight(now) {
+    if (!flight.to) return;
+    const u = Math.min(1, (now - flight.t0) / 650), s = u * u * (3 - 2 * u);
+    V.camera.position.lerpVectors(flight.from.pos, flight.to.pos, s); V.controls.target.lerpVectors(flight.from.target, flight.to.target, s);
+    if (u >= 1) flight.to = null;
+  }
+  function home(instant) {
+    V.resize();
+    const box = G4BL.bounds(THREE, V.built.items.filter(it => !it.marker && it.mesh.visible));
+    if (box.isEmpty()) box.set(new THREE.Vector3(-200, -200, -200), new THREE.Vector3(200, 200, 200));
+    const c = box.getCenter(new THREE.Vector3()), s = box.getSize(new THREE.Vector3());
+    const d = fitDistance(Math.hypot(s.x, s.z) / 2, s.y / 2), dir = new THREE.Vector3(0.75, 0.5, -1).normalize();
+    const far = Math.max(1000, 20 * s.length()); V.camera.far = far; V.camera.near = Math.max(0.01, s.length() / 20000); V.camera.updateProjectionMatrix();
+    flyTo(c.clone().addScaledVector(dir, d), c, instant);
+  }
+  function flyToItems(its) {
+    const box = new THREE.Box3();
+    for (const it of its) { it.mesh.updateMatrixWorld(true); box.expandByObject(it.mesh); }
+    if (box.isEmpty()) return;
+    const c = box.getCenter(new THREE.Vector3()), r = Math.max(5, box.getSize(new THREE.Vector3()).length() / 2);
+    const dir = V.camera.position.clone().sub(V.controls.target).normalize();
+    flyTo(c.clone().addScaledVector(dir, fitDistance(r, r)), c);
+  }
+  $("home").addEventListener("click", () => home(false));
+  $("toggle").addEventListener("click", () => { const c = $("tab-sim").classList.toggle("collapsed"); $("toggle").textContent = c ? "▶ panel" : "◀ panel"; V.resize(); });
+
+  // ============================================================ selection (explorer-like)
+  let hovered = null;
+  function paint(it) {
+    if (!it || !it.mesh.material || !it.mesh.material.emissive) return;
+    const id = it.p.id;
+    if (S.sel.has(id)) it.mesh.material.emissive.set(css("--sel")).multiplyScalar(id === S.primary ? 0.7 : 0.5);
+    else if (it === hovered) it.mesh.material.emissive.set(css("--sel")).multiplyScalar(0.4);
+    else if (isPending(id)) it.mesh.material.emissive.set(css("--chg")).multiplyScalar(0.35);
+    else it.mesh.material.emissive.setHex(0);
+  }
+  function paintAll() { if (V.built) for (const it of V.built.items) paint(it); }
+  function highlight(it, fromList) {
+    const prev = hovered; hovered = it;
+    if (prev && prev !== it) { paint(prev); const r = rows.get(prev.p.id); if (r) r.classList.remove("hl"); }
+    if (it) { paint(it); const r = rows.get(it.p.id); if (r) { r.classList.add("hl"); if (!fromList) r.scrollIntoView({ block: "nearest" }); } }
+    $("c").style.cursor = MZ.mode ? "crosshair" : it && !fromList ? "pointer" : "";
+  }
+  function setSelection(ids, primary, scroll) {
+    const prev = new Set(S.sel);
+    S.sel = new Set(ids.filter(id => V.items.has(id)));
+    S.primary = primary && S.sel.has(primary) ? primary : (S.sel.size ? [...S.sel].pop() : null);
+    if (V.tc.object && !G.items.every(it => S.sel.has(it.p.id))) stopGizmo();
+    for (const id of new Set([...prev, ...S.sel])) {
+      paint(V.items.get(id));
+      const r = rows.get(id);
+      if (r) { r.classList.toggle("sel", S.sel.has(id)); const cb = r.querySelector("input"); if (cb) cb.checked = S.sel.has(id); }
+    }
+    if (S.primary) paint(V.items.get(S.primary));
+    if (scroll && S.primary) { const r = rows.get(S.primary); if (r) r.scrollIntoView({ block: "nearest" }); }
+    updateSelBar(); showSelected(); applyVisibility();
+  }
+  function selectOnly(id, scroll) { S.anchor = id; setSelection(id ? [id] : [], id, scroll); }
+  function toggleSel(id) {
+    const ids = new Set(S.sel);
+    if (ids.has(id)) ids.delete(id); else ids.add(id);
+    S.anchor = id; setSelection([...ids], ids.has(id) ? id : S.primary);
+  }
+  function selectRange(id) {
+    const order = S.listOrder, a = order.indexOf(S.anchor), b = order.indexOf(id);
+    if (a < 0 || b < 0) { selectOnly(id); return; }
+    const [i, j] = a < b ? [a, b] : [b, a];
+    setSelection(order.slice(i, j + 1), id);       // Explorer: the range replaces the selection, the anchor stays
+  }
+  function selectAll() { const all = S.scene.placements.map(p => p.id); S.anchor = all[0]; setSelection(all, S.primary || all[0]); }
+  function updateSelBar() {
+    const n = S.sel.size, total = S.scene ? S.scene.placements.length : 0, cb = $("selAll");
+    cb.checked = n > 0 && n === total; cb.indeterminate = n > 0 && n < total;
+    $("selCount").textContent = n ? `${n} selected` : "";
+    for (const id of ["hideSel", "showSel", "isoSel"]) $(id).disabled = n === 0;
+    $("showAll").disabled = !S.hidden.size && !S.isolated;
+  }
+  $("selAll").addEventListener("change", () => { if ($("selAll").checked) selectAll(); else setSelection([], null); });
+  $("hideSel").addEventListener("click", () => setHidden([...S.sel], true));
+  $("showSel").addEventListener("click", () => setHidden([...S.sel], false));
+  $("isoSel").addEventListener("click", () => isolate([...S.sel]));
+  $("showAll").addEventListener("click", () => { S.hidden.clear(); isolate(null); });
+  $("selHide2").addEventListener("click", () => setHidden([...S.sel], true));
+  $("selIso2").addEventListener("click", () => isolate([...S.sel]));
+  $("selFly").addEventListener("click", () => flyToItems(selItems()));
+  const DBL = 250; let pendingClick = null;
+  function later(f) { cancelLater(); pendingClick = setTimeout(() => { pendingClick = null; f(); }, DBL); }
+  function cancelLater() { if (pendingClick) { clearTimeout(pendingClick); pendingClick = null; } }
+
+  const raycaster = new THREE.Raycaster(), pointer = new THREE.Vector2();
+  function pick(e, filter) {
+    const canvas = $("c"), r = canvas.getBoundingClientRect();
+    pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    raycaster.setFromCamera(pointer, V.camera);
+    const targets = [];
+    V.built.group.traverse(o => { if (o.isMesh && o.userData.item && o.visible && (!o.parent || o.parent.visible)) targets.push(o); });
+    return raycaster.intersectObjects(targets, false).find(h => h.object.userData.item && !clippedAway(h.point) && (!filter || filter(h)));
+  }
+  let hoverQueued = null, hoverScheduled = false;   // one raycast per frame at most (CAD meshes are large)
+  function bindViewEvents() {
+    const canvas = $("c");
+    canvas.addEventListener("pointermove", e => {
+      if (G.dragging || section.drag) return;
+      hoverQueued = e;
+      if (hoverScheduled) return;
+      hoverScheduled = true;
+      requestAnimationFrame(() => {
+        hoverScheduled = false;
+        const ev = hoverQueued; hoverQueued = null; if (!ev || !V.built) return;
+        const hit = pick(ev), it = hit ? hit.object.userData.item : null;
+        highlight(realItem(it), false);
+        measureHover(hit);
+        const info = $("info");
+        if (!it || MZ.mode) { info.hidden = true; return; }
+        info.textContent = (it.p.info || [it.p.name]).join("\n") + (isPending(it.p.id) ? "\n— has pending changes —" : ""); info.hidden = false;
+        const r = canvas.getBoundingClientRect();
+        info.style.left = Math.min(ev.clientX - r.left + 14, r.width - info.offsetWidth - 8) + "px";
+        info.style.top = Math.min(ev.clientY - r.top + 14, r.height - info.offsetHeight - 8) + "px";
+      });
+    });
+    canvas.addEventListener("pointerleave", () => { $("info").hidden = true; highlight(null, false); measureHover(null); });
+    let down = null;
+    canvas.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+    canvas.addEventListener("click", e => {
+      if (section.justDragged || G.justDragged || !down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+      const hit = pick(e), it = realItem(hit ? hit.object.userData.item : null);
+      if (MZ.mode) { measureClick(e, hit, it); return; }
+      if (e.ctrlKey && e.shiftKey) {               // material: of the whole selection if the part is in it
+        if (!it) return;
+        cancelLater();
+        if (!S.sel.has(it.p.id)) selectOnly(it.p.id, true);
+        openPicker([...S.sel].map(id => V.items.get(id).p), e.clientX, e.clientY);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey) { cancelLater(); if (it) toggleIsolate(it.p.id); else if (S.isolated) isolate(null); return; }   // on empty space: everything again
+      if (e.shiftKey) { if (it) { cancelLater(); toggleSel(it.p.id); } return; }
+      later(() => {
+        selectOnly(it ? it.p.id : null, true);
+        if (!it && section.active && section.handles) { section.handles = false; updateSection(); }
+      });
+    });
+    canvas.addEventListener("dblclick", e => {
+      cancelLater();
+      if (section.justDragged || G.justDragged || MZ.mode || e.ctrlKey || e.shiftKey || e.metaKey) return;
+      const hit = pick(e), it = realItem(hit ? hit.object.userData.item : null);
+      if (it) { highlight(null, false); $("info").hidden = true; setHidden([it.p.id], true); }
+    });
+    bindSectionEvents(canvas);
+  }
+
+  // ============================================================ section view (from the reference viewer)
+  function clippedAway(point) { return section.active && section.plane.distanceToPoint(point) < 0; }
+  let sectionItems = [];
+  function attachSection() {
+    while (V.capGroup.children.length) V.capGroup.remove(V.capGroup.children[0]);
+    sectionItems = V.built.items.filter(it => !it.marker && it.mesh && it.mesh.geometry && it.edges);
+    const box = G4BL.bounds(THREE, sectionItems);
+    const size = box.isEmpty() ? 4000 : 4 * box.getSize(new THREE.Vector3()).length();
+    const capGeom = new THREE.PlaneGeometry(size, size);
+    const base = { depthWrite: false, depthTest: false, colorWrite: false, stencilWrite: true, stencilFunc: THREE.AlwaysStencilFunc, clippingPlanes: V.clipPlanes };
+    sectionItems.forEach((it, i) => {
+      it.mesh.material.clippingPlanes = V.clipPlanes; it.edges.material.clippingPlanes = V.clipPlanes;
+      const inc = THREE.IncrementWrapStencilOp, dec = THREE.DecrementWrapStencilOp;
+      const back = new THREE.Mesh(it.mesh.geometry, new THREE.MeshBasicMaterial({ ...base, side: THREE.BackSide, stencilFail: inc, stencilZFail: inc, stencilZPass: inc }));
+      const front = new THREE.Mesh(it.mesh.geometry, new THREE.MeshBasicMaterial({ ...base, side: THREE.FrontSide, stencilFail: dec, stencilZFail: dec, stencilZPass: dec }));
+      back.renderOrder = front.renderOrder = 10 + 2 * i; back.visible = front.visible = false; it.mesh.add(back, front);
+      const rep0 = THREE.ReplaceStencilOp;
+      const cap = new THREE.Mesh(capGeom, new THREE.MeshLambertMaterial({ color: it.mesh.material.color.clone().multiplyScalar(0.82), side: THREE.DoubleSide,
+        stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc, stencilFail: rep0, stencilZFail: rep0, stencilZPass: rep0 }));
+      cap.renderOrder = 11 + 2 * i; cap.onAfterRender = r => r.clearStencil(); V.capGroup.add(cap);
+      it.section = { back, front, cap };
+    });
+    updateSection();
+  }
+  function sectionSync() {
+    V.capGroup.visible = section.active;
+    for (const it of sectionItems) { const on = section.active && it.mesh.visible; it.section.back.visible = it.section.front.visible = it.section.cap.visible = on; }
+  }
+  const AXES = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
+  function nearestAxis(d) { let best = AXES[0], dot = 0; for (const a of AXES) if (Math.abs(a.dot(d)) > Math.abs(dot)) { best = a; dot = a.dot(d); } return best.clone().multiplyScalar(Math.sign(dot) || 1); }
+  function setNormal(n) {
+    section.n.copy(n).normalize();
+    const helper = Math.abs(section.n.x) < 0.9 ? AXES[0] : AXES[2];
+    section.u.copy(helper).addScaledVector(section.n, -helper.dot(section.n)).normalize(); section.v.crossVectors(section.n, section.u);
+  }
+  function updateSection() {
+    if (section.active) section.plane.setFromNormalAndCoplanarPoint(section.n, section.pivot); else section.plane.set(new THREE.Vector3(0, 0, 1), FAR);
+    V.capGroup.position.copy(section.pivot); V.capGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), section.n);
+    V.sgizmo.position.copy(section.pivot); V.sgizmo.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(section.u, section.v, section.n));
+    V.sgizmo.visible = section.active && section.handles;
+  }
+  function openSection(point) { const view = V.controls.target.clone().sub(V.camera.position).normalize(); setNormal(nearestAxis(view)); section.pivot.copy(point); section.active = true; section.handles = true; updateSection(); applyVisibility(); }
+  function closeSection() { section.active = false; section.drag = null; updateSection(); applyVisibility(); }
+  const pickables = [], handleMats = {};
+  function buildSectionGizmo() {
+    const g = V.sgizmo = new THREE.Group(); g.visible = false; g.renderOrder = 1000; V.scene3.add(g);
+    const mat = color => new THREE.MeshBasicMaterial({ color: new THREE.Color(color), depthTest: false, depthWrite: false, transparent: true, opacity: 0.95 });
+    const PICK = new THREE.MeshBasicMaterial({ visible: false });
+    function add(group, handle, color, parts) {
+      const m = mat(color); handleMats[handle] = { mat: m, color: new THREE.Color(color) };
+      for (const [geom, pg, place] of parts) { const a = new THREE.Mesh(geom, m); a.renderOrder = 1000; place(a); group.add(a); const pk = new THREE.Mesh(pg || geom, PICK); place(pk); pk.userData.handle = handle; group.add(pk); pickables.push(pk); }
+    }
+    const slide = new THREE.Group(); g.add(slide);
+    const sp = [[new THREE.CylinderGeometry(0.022, 0.022, 1.3, 12), new THREE.CylinderGeometry(0.08, 0.08, 1.3, 8), m => { m.rotation.x = Math.PI / 2; }]];
+    for (const sg of [1, -1]) sp.push([new THREE.ConeGeometry(0.07, 0.2, 16), new THREE.ConeGeometry(0.13, 0.26, 8), m => { m.position.z = sg * 0.75; m.rotation.x = sg * Math.PI / 2; }]);
+    add(slide, "slide", css("--accent") || "#2a6fdb", sp);
+    const R = 0.62, ARC = 100 * Math.PI / 180;
+    const arc = () => {
+      const t = new THREE.TorusGeometry(R, 0.018, 8, 48, ARC); t.rotateZ(-ARC / 2);
+      const tp = new THREE.TorusGeometry(R, 0.07, 6, 32, ARC); tp.rotateZ(-ARC / 2);
+      const parts = [[t, tp, () => {}]];
+      for (const sg of [1, -1]) {
+        const th = sg * ARC / 2, tan = new THREE.Vector3(-Math.sin(th), Math.cos(th), 0).multiplyScalar(sg);
+        parts.push([new THREE.ConeGeometry(0.06, 0.17, 16), new THREE.ConeGeometry(0.12, 0.24, 8), m => { m.position.set(R * Math.cos(th), R * Math.sin(th), 0); m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tan); }]);
+      }
+      return parts;
+    };
+    const basis = (X, Y, Z) => new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3(...X), new THREE.Vector3(...Y), new THREE.Vector3(...Z)));
+    const rotU = new THREE.Group(); rotU.quaternion.copy(basis([0, 1, 0], [0, 0, 1], [1, 0, 0])); g.add(rotU); add(rotU, "rotU", "#d9534f", arc());
+    const rotV = new THREE.Group(); rotV.quaternion.copy(basis([1, 0, 0], [0, 0, -1], [0, 1, 0])); g.add(rotV); add(rotV, "rotV", "#3c9a5f", arc());
+  }
+  function sectionFrame() { if (V.sgizmo.visible) V.sgizmo.scale.setScalar(Math.max(1e-3, V.camera.position.distanceTo(section.pivot) * 0.16)); }
+  function bindSectionEvents(canvas) {
+    const gRay = new THREE.Raycaster(), gPtr = new THREE.Vector2();
+    const setRay = e => { const r = canvas.getBoundingClientRect(); gPtr.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1); gRay.setFromCamera(gPtr, V.camera); };
+    const handleAt = e => { if (!section.active || !V.sgizmo.visible) return null; setRay(e); const h = gRay.intersectObjects(pickables, false)[0]; return h ? h.object.userData.handle : null; };
+    const lineParam = (P, d) => { const O = gRay.ray.origin, w = gRay.ray.direction, w0 = P.clone().sub(O), b = d.dot(w), den = 1 - b * b; if (den < 1e-6) return null; return (b * w.dot(w0) - d.dot(w0)) / den; };
+    const ringPoint = (axis, P) => gRay.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(axis, P), new THREE.Vector3());
+    let hoveredHandle = null;
+    const paintHandles = a => { for (const [h, { mat, color }] of Object.entries(handleMats)) mat.color.copy(color).lerp(new THREE.Color(0xffffff), h === a ? 0.35 : 0); };
+    canvas.parentElement.addEventListener("pointerdown", e => {
+      hideMenu(e);
+      if (e.button !== 0) return;
+      const handle = handleAt(e); if (!handle) return;
+      e.stopPropagation(); e.preventDefault(); V.controls.enabled = false;
+      const d = { handle, n0: section.n.clone(), u0: section.u.clone(), v0: section.v.clone(), p0: section.pivot.clone() };
+      if (handle === "slide") d.t0 = lineParam(d.p0, d.n0); else { d.axis = handle === "rotU" ? d.u0 : d.v0; const q = ringPoint(d.axis, d.p0); d.r0 = q ? q.sub(d.p0) : null; }
+      section.drag = d; canvas.style.cursor = "grabbing";
+    }, true);
+    window.addEventListener("pointermove", e => {
+      const d = section.drag;
+      if (!d) { const h = e.target === canvas ? handleAt(e) : null; if (h !== hoveredHandle) { hoveredHandle = h; paintHandles(h); } if (h) canvas.style.cursor = "grab"; return; }
+      setRay(e);
+      if (d.handle === "slide") { const t = lineParam(d.p0, d.n0); if (t === null || d.t0 === null) return; section.pivot.copy(d.p0).addScaledVector(d.n0, t - d.t0); }
+      else {
+        const q = ringPoint(d.axis, d.p0); if (!q || !d.r0) return;
+        const r = q.sub(d.p0), angle = Math.atan2(d.axis.dot(new THREE.Vector3().crossVectors(d.r0, r)), d.r0.dot(r));
+        section.n.copy(d.n0).applyAxisAngle(d.axis, angle);
+        if (d.handle === "rotU") { section.u.copy(d.u0); section.v.copy(d.v0).applyAxisAngle(d.axis, angle); } else { section.v.copy(d.v0); section.u.copy(d.u0).applyAxisAngle(d.axis, angle); }
+      }
+      updateSection();
+    });
+    window.addEventListener("pointerup", () => { if (!section.drag) return; section.drag = null; V.controls.enabled = true; canvas.style.cursor = ""; section.justDragged = true; setTimeout(() => { section.justDragged = false; }, 0); });
+    let rightDown = null;
+    canvas.addEventListener("pointerdown", e => { if (e.button === 2) rightDown = [e.clientX, e.clientY]; });
+    canvas.addEventListener("contextmenu", e => e.preventDefault());
+    window.addEventListener("pointerup", e => {
+      if (e.button !== 2 || !rightDown) return;
+      const moved = Math.hypot(e.clientX - rightDown[0], e.clientY - rightDown[1]); rightDown = null;
+      if (moved > 4 || e.target !== canvas) return;
+      const hit = pick(e), real = realItem(hit ? hit.object.userData.item : null);
+      V.menuPoint = hit ? hit.point.clone() : V.controls.target.clone();
+      V.menuItem = real;
+      if (real && !S.sel.has(real.p.id)) selectOnly(real.p.id, true);
+      for (const id of ["ctxMove", "ctxRotate", "ctxMaterial", "ctxEnable", "ctxIsolate", "ctxHide", "ctxSep0"]) $(id).hidden = !real;
+      const many = S.sel.size > 1 ? ` (${S.sel.size} parts)` : "";
+      if (real) {
+        $("ctxEnable").textContent = (effective(real.p, "enabled") ? "exclude from the simulation" : "include in the simulation") + many;
+        $("ctxMaterial").textContent = "material…" + many; $("ctxMove").textContent = "move (G)" + many; $("ctxRotate").textContent = "rotate (R)" + many;
+        $("ctxHide").textContent = "hide" + many; $("ctxIsolate").textContent = (S.isolated && S.isolated.has(real.p.id) && S.isolated.size === 1 ? "show everything again" : "isolate") + many;
+      }
+      for (const id of ["ctxFlip", "ctxSnap", "ctxClose"]) $(id).hidden = !section.active;
+      $("ctxEdit").hidden = !(section.active && !section.handles);
+      $("ctxSection").textContent = section.active ? "move section here" : "section view here";
+      const ctx = $("ctx"), r = canvas.parentElement.getBoundingClientRect();
+      ctx.hidden = false;
+      ctx.style.left = Math.min(e.clientX - r.left, r.width - ctx.offsetWidth - 6) + "px";
+      ctx.style.top = Math.min(e.clientY - r.top, r.height - ctx.offsetHeight - 6) + "px";
+      V.menuXY = [e.clientX, e.clientY];
+    });
+  }
+  function hideMenu(e) { const ctx = $("ctx"); if (!ctx.hidden && (!e || !ctx.contains(e.target))) ctx.hidden = true; }
+  window.addEventListener("pointerdown", e => { hideMenu(e); const pk = $("picker"); if (!pk.hidden && !pk.contains(e.target) && e.target !== $("selMaterial")) closePicker(); });
+  const closeCtx = () => { $("ctx").hidden = true; };
+  $("ctxSection").addEventListener("click", () => { closeCtx(); if (section.active) { section.pivot.copy(V.menuPoint); section.handles = true; updateSection(); } else openSection(V.menuPoint); });
+  $("ctxEdit").addEventListener("click", () => { closeCtx(); section.handles = true; updateSection(); });
+  $("ctxFlip").addEventListener("click", () => { closeCtx(); section.n.negate(); section.v.negate(); updateSection(); });
+  $("ctxSnap").addEventListener("click", () => { closeCtx(); setNormal(nearestAxis(section.n)); updateSection(); });
+  $("ctxClose").addEventListener("click", () => { closeCtx(); closeSection(); });
+  $("ctxMove").addEventListener("click", () => { closeCtx(); startGizmo("translate"); });
+  $("ctxRotate").addEventListener("click", () => { closeCtx(); startGizmo("rotate"); });
+  $("ctxMaterial").addEventListener("click", () => { closeCtx(); openPicker(selItems().map(it => it.p), V.menuXY[0], V.menuXY[1]); });
+  $("ctxEnable").addEventListener("click", () => { closeCtx(); if (V.menuItem) setEnabled(selItems().map(it => it.p), !effective(V.menuItem.p, "enabled")); });
+  $("ctxHide").addEventListener("click", () => { closeCtx(); setHidden([...S.sel], true); });
+  $("ctxIsolate").addEventListener("click", () => { closeCtx(); if (S.sel.size > 1) isolate([...S.sel]); else if (V.menuItem) toggleIsolate(V.menuItem.p.id); });
+
+  // ============================================================ move / rotate handle (whole selection)
+  const G = { items: [], P0: null, M0s: null, dragging: false, justDragged: false, start: null };
+  const selItems = () => [...S.sel].map(id => V.items.get(id)).filter(it => it && !it.marker);
+  function startGizmo(mode) {
+    const its = selItems();
+    if (!its.length) { toast("select a part first"); return; }
+    if (dirtyBlock()) return;
+    if (MZ.mode) setMeasureMode(null);
+    G.items = its;
+    const box = new THREE.Box3();
+    for (const it of its) { it.mesh.updateMatrixWorld(true); box.expandByObject(it.mesh); }
+    V.proxy.position.copy(box.getCenter(new THREE.Vector3())); V.proxy.quaternion.identity(); V.proxy.scale.set(1, 1, 1); V.proxy.updateMatrixWorld(true);
+    V.tc.attach(V.proxy); V.tc.setMode(mode); applySnap();
+    $("gizmobar").hidden = false;
+    $("gizmoMode").textContent = (mode === "translate" ? "moving " : "rotating ") + (its.length > 1 ? `${its.length} parts` : shortName(its[0]));
+  }
+  function stopGizmo() { if (V.tc.object) V.tc.detach(); G.items = []; G.P0 = null; $("gizmobar").hidden = true; }
+  function applySnap() {
+    const v = +$("snap").value;
+    V.tc.setTranslationSnap(null);    // translation is snapped relative to the start (below), not to a world grid
+    V.tc.setRotationSnap(v ? THREE.MathUtils.degToRad(v === 0.1 ? 1 : v === 1 ? 5 : 15) : null);
+  }
+  $("snap").addEventListener("change", applySnap);
+  $("gizmoDone").addEventListener("click", stopGizmo);
+  function gizmoDown() {
+    if (!G.items.length) return;
+    G.dragging = true; V.proxy.updateMatrixWorld(true);
+    G.P0 = V.proxy.matrixWorld.clone(); G.M0s = G.items.map(it => it.mesh.matrix.clone()); G.start = V.proxy.position.clone();
+  }
+  function gizmoChange() {
+    if (!G.items.length || !G.P0) return;
+    const snap = +$("snap").value;
+    if (V.tc.getMode() === "translate" && snap) {
+      const d = V.proxy.position.clone().sub(G.start);
+      d.set(Math.round(d.x / snap) * snap, Math.round(d.y / snap) * snap, Math.round(d.z / snap) * snap);
+      V.proxy.position.copy(G.start).add(d);
+    }
+    V.proxy.updateMatrixWorld(true);
+    const D = V.proxy.matrixWorld.clone().multiply(G.P0.clone().invert());
+    G.items.forEach((it, k) => setItemMatrix(it, D.clone().multiply(G.M0s[k])));
+    const t = V.proxy.position.clone().sub(G.start), who = G.items.length > 1 ? `${G.items.length} parts` : shortName(G.items[0]);
+    $("gizmoMode").textContent = V.tc.getMode() === "translate" ? `moving ${who}: Δ (${num(t.x, 3)}, ${num(t.y, 3)}, ${num(t.z, 3)}) mm` : `rotating ${who}`;
+  }
+  function gizmoUp() {
+    if (!G.items.length || !G.P0) return;
+    G.dragging = false;
+    const ops = [];
+    G.items.forEach((it, k) => { if (!it.mesh.matrix.equals(G.M0s[k])) ops.push(Object.assign({ op: "move", target: it.p.id }, matToOp(it.mesh.matrix))); });
+    G.P0 = null;
+    G.justDragged = true; setTimeout(() => { G.justDragged = false; }, 0);
+    if (ops.length) queueOps(ops);
+  }
+
+  // ============================================================ pending operations
+  const isPending = id => S.pending.some(o => o.target === id);
+  function pendingValue(id, key) { for (let i = S.pending.length - 1; i >= 0; i--) { const o = S.pending[i]; if (o.target === id && o.key === key) return o.op === "unset" ? null : o.value; } return undefined; }
+  function effective(p, key) {
+    const v = pendingValue(p.id, key);
+    if (key === "enabled") { if (v === undefined) return p.enabled; return v === null ? true : !(v === "0" || v === "false"); }
+    if (key === "material") return v === undefined ? p.material : v;
+    return v;
+  }
+  function queueOps(ops) {
+    if (dirtyBlock()) return;
+    for (const op of ops) {
+      const same = o => o.op === op.op && o.target === op.target && o.key === op.key;
+      S.pending = S.pending.filter(o => !same(o));
+      if (op.op === "move") S.pending = S.pending.filter(o => !(o.target === op.target && ["offset", "rotate", "position", "rotation"].includes(o.key)));
+      if ((op.op === "set" || op.op === "unset") && ["offset", "rotate", "position", "rotation"].includes(op.key)) S.pending = S.pending.filter(o => !(o.op === "move" && o.target === op.target));
+      S.pending.push(op);
+    }
+    S.proposal = null;
+    updatePendingUI(); renderList(); showSelected(); paintAll(); applyVisibility();
+  }
+  const queueOp = op => queueOps([op]);
+  function updatePendingUI() {
+    const n = S.pending.length;
+    $("banner").hidden = n === 0;
+    $("bannerText").textContent = `${n} change${n === 1 ? "" : "s"} made in the 3D view, not yet in the code`;
+    $("codeDot").hidden = n === 0;
+    $("reviewPrompt").hidden = n === 0;
+    $("reviewMsg").textContent = `${n} change${n === 1 ? "" : "s"} from the 3D view, highlighted in the code. Keep them?`;
+    for (const b of document.querySelectorAll("#codeViews button")) if (b.dataset.v !== "editor") b.disabled = n === 0;
+    $("code").readOnly = n > 0;
+    if (n === 0 && S.codeView !== "editor") setCodeView("editor");
+  }
+  $("bannerReview").addEventListener("click", () => openReview());
+  async function ensureProposal() {
+    if (S.proposal || !S.pending.length) return S.proposal;
+    try { S.proposal = await api("/api/propose", { text: S.saved, ops: S.pending }); }
+    catch (e) { toast("could not compute the changes: " + e.message, true); S.proposal = null; }
+    return S.proposal;
+  }
+  async function openReview() { setTab("code"); if (await ensureProposal()) setCodeView("after"); }
+  async function acceptChanges(keep) {
+    const total = S.pending.length;
+    try {
+      const res = await api("/api/accept", { text: S.saved, ops: S.pending, keep, base_mtime: S.mtime, have: Object.keys(S.solids) });
+      S.text = S.saved = res.text; S.mtime = res.mtime; S.pending = []; S.proposal = null; S.dirty = false;
+      setCodeView("editor"); $("code").value = S.text;
+      loadScene(res.scene); updateSaveBtn();
+      toast(keep.length ? `${keep.length} of ${total} change${total === 1 ? "" : "s"} written to the file` : "all changes discarded");
+    } catch (e) { toast(e.message, true); }
+  }
+  function discardAll() { S.pending = []; S.proposal = null; setCodeView("editor"); loadScene(S.scene); toast("changes from the 3D view discarded"); }
+  $("keepAll").addEventListener("click", async () => { const p = await ensureProposal(); if (p) acceptChanges(p.changes.map(c => c.id)); });
+  $("discardAll").addEventListener("click", discardAll);
+  $("reviewOne").addEventListener("click", async () => { const p = await ensureProposal(); if (!p) return; S.review = { i: 0, keep: new Map() }; showReviewStep(); });
+  function showReviewStep() {
+    const p = S.proposal, r = S.review, c = p.changes[r.i];
+    $("reviewModal").hidden = false;
+    $("rvTitle").textContent = `change ${r.i + 1} of ${p.changes.length}`;
+    $("rvLabel").textContent = c.label;
+    $("rvDiff").innerHTML = c.before.map((l, k) => diffLine(c.before_lines[k], l, "old")).join("") + c.after.map((l, k) => diffLine(c.after_lines[k], l, "new")).join("");
+    $("rvBack").disabled = r.i === 0;
+    $("rvKeep").focus();
+  }
+  function reviewDecide(keep) {
+    const p = S.proposal, r = S.review;
+    if (!p || !r) { $("reviewModal").hidden = true; return; }
+    r.keep.set(p.changes[r.i].id, keep);
+    if (r.i + 1 < p.changes.length) { r.i++; showReviewStep(); return; }
+    $("reviewModal").hidden = true;
+    const kept = p.changes.filter(c => r.keep.get(c.id)).map(c => c.id);
+    S.review = null;
+    acceptChanges(kept);
+  }
+  $("rvKeep").addEventListener("click", () => reviewDecide(true));
+  $("rvDrop").addEventListener("click", () => reviewDecide(false));
+  $("rvBack").addEventListener("click", () => { if (S.review && S.review.i > 0) { S.review.i--; showReviewStep(); } });
+  $("rvCancel").addEventListener("click", () => { $("reviewModal").hidden = true; S.review = null; });
+
+  // ============================================================ panel: list, selection, parameters
+  let rows = new Map();
+  const EYE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-7 11-7c2.2 0 4.1.7 5.7 1.7M23 12s-4 7-11 7c-2.2 0-4.1-.7-5.7-1.7"/><path d="M3 3l18 18"/></svg>';
+  function renderPanelStatic() {
+    const sc = S.scene;
+    $("title").textContent = sc.title; $("subtitle").textContent = S.path;
+    const params = $("params"); params.innerHTML = "";
+    for (const name of Object.keys(sc.params).sort()) { const d = document.createElement("div"); d.className = "it"; d.textContent = `${name} = ${sc.params[name]}${name in sc.overrides ? "   (command line)" : ""}`; params.appendChild(d); }
+  }
+  function badges(p) {
+    const b = [];
+    if (isPending(p.id)) b.push(["pd", "pending"]);
+    const mat = effective(p, "material");
+    if (p.material_error || (!mat && effective(p, "enabled"))) b.push(["er", mat ? "material?" : "no material"]);
+    if (p.rep.mode === "exact") b.push(["ex", "exact"]); else b.push(["", p.rep.type === "stl" ? "stl" : "mesh"]);
+    if (p.rep.mode === "mesh" && p.rep.tol_met === false && p.rep.type !== "stl") b.push(["wa", "tol"]);
+    if (p.rep.mode === "mesh" && p.rep.watertight === false) b.push(["wa", "open"]);
+    if (p.cad && p.cad.deviates) b.push(["mv", "moved"]);
+    if (!effective(p, "enabled")) b.push(["", "excluded"]);
+    return b;
+  }
+  function renderList() {
+    if (!S.scene) return;
+    const list = $("list"), top = list.scrollTop; list.innerHTML = ""; rows = new Map(); S.listOrder = [];
+    const groups = [];
+    for (const imp of S.scene.imports) groups.push([`import:${imp.id}`, `${imp.id} · ${imp.file}`, S.scene.placements.filter(p => p.cad && p.cad.import === imp.id)]);
+    groups.push(["parts", "parts", S.scene.placements.filter(p => !p.cad && p.group === "solids")]);
+    groups.push(["detectors", "virtual detectors", S.scene.placements.filter(p => p.group === "detectors")]);
+    for (const [key, title, ps] of groups) {
+      if (!ps.length) continue;
+      const head = document.createElement("div"); head.className = "g";
+      const col = S.collapsed.has(key);
+      head.textContent = `${col ? "▸" : "▾"} ${title} · ${ps.length}`;
+      head.title = "click: fold · Ctrl+click: select this group";
+      head.addEventListener("click", e => {
+        if (e.ctrlKey || e.metaKey) { setSelection(ps.map(p => p.id), ps[0].id); return; }
+        if (col) S.collapsed.delete(key); else S.collapsed.add(key); renderList();
+      });
+      list.appendChild(head);
+      if (col) continue;
+      for (const p of ps) {
+        S.listOrder.push(p.id);
+        const visible = isVisible(p), hiddenByUser = S.hidden.has(p.id);
+        const row = document.createElement("div");
+        row.className = "it" + (S.sel.has(p.id) ? " sel" : "") + (!visible || !effective(p, "enabled") ? " off" : "");
+        row.title = p.id;
+        const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = S.sel.has(p.id); cb.title = "select";
+        cb.addEventListener("click", e => { e.stopPropagation(); toggleSel(p.id); }); cb.addEventListener("dblclick", e => e.stopPropagation());
+        const eye = document.createElement("button"); eye.type = "button"; eye.className = "eye" + (hiddenByUser ? " off" : "");
+        eye.innerHTML = hiddenByUser ? EYE_OFF : EYE; eye.title = hiddenByUser ? "hidden: click to show" : "click to hide";
+        eye.addEventListener("click", e => { e.stopPropagation(); setHidden([p.id], !S.hidden.has(p.id)); }); eye.addEventListener("dblclick", e => e.stopPropagation());
+        const sw = document.createElement("i"); sw.style.background = `rgb(${p.color.slice(0, 3).map(c => Math.round(255 * c)).join(",")})`;
+        const nm = document.createElement("span"); nm.className = "nm"; nm.textContent = p.cad ? p.id.slice(p.cad.import.length + 1) : p.id;
+        const bs = document.createElement("span"); bs.className = "badges";
+        for (const [cls, t] of badges(p)) { const s = document.createElement("span"); s.className = "badge " + cls; s.textContent = t; bs.appendChild(s); }
+        row.append(cb, eye, sw, nm, bs);
+        row.addEventListener("click", e => {
+          if (e.ctrlKey && e.shiftKey) {
+            if (!S.sel.has(p.id)) selectOnly(p.id);
+            openPicker([...S.sel].map(id => V.items.get(id).p), e.clientX, e.clientY); return;
+          }
+          if (e.ctrlKey || e.metaKey) { toggleSel(p.id); return; }
+          if (e.shiftKey) { selectRange(p.id); return; }
+          later(() => { selectOnly(p.id); const it = V.items.get(p.id); if (it && isVisible(p)) flyToItems([it]); });
+        });
+        row.addEventListener("dblclick", e => { if (e.ctrlKey || e.shiftKey || e.metaKey) return; cancelLater(); setHidden([p.id], !S.hidden.has(p.id)); });
+        row.addEventListener("mouseenter", () => highlight(V.items.get(p.id) || null, true));
+        row.addEventListener("mouseleave", () => highlight(null, true));
+        list.appendChild(row); rows.set(p.id, row);
+      }
+    }
+    list.scrollTop = top;
+    updateSelBar();
+  }
+  function showSelected() {
+    const its = selItems(), box = $("selBox");
+    box.hidden = !its.length;
+    if (!its.length) return;
+    const many = its.length > 1, it = many ? (V.items.get(S.primary) || its[0]) : its[0], p = it.p;
+    $("selMulti").hidden = !many;
+    $("selPrim").hidden = many || !!p.cad; $("selCad").hidden = many || !p.cad;
+    if (many) {
+      $("selName").textContent = `${its.length} parts`;
+      $("selInfo").textContent = its.slice(0, 6).map(shortName).join("\n") + (its.length > 6 ? `\n… and ${its.length - 6} more` : "");
+      const mats = new Set(its.map(x => effective(x.p, "material") || "— none —"));
+      const mp = its.some(x => pendingValue(x.p.id, "material") !== undefined);
+      $("selMaterial").textContent = (mats.size === 1 ? [...mats][0] : `mixed (${mats.size} materials)`) + (mp ? "   (pending)" : "");
+      $("selMaterial").classList.toggle("loud", mp);
+      const en = its.map(x => effective(x.p, "enabled"));
+      $("selEnabled").checked = en.every(Boolean); $("selEnabled").indeterminate = !en.every(Boolean) && en.some(Boolean);
+      $("resetCad").hidden = !its.some(x => x.p.cad && (x.p.cad.deviates || S.pending.some(o => o.op === "move" && o.target === x.p.id)));
+      const a = its.every(x => S.opacity.has(x.p.id)) ? S.opacity.get(its[0].p.id) : 1;
+      $("selOpacity").value = Math.round(a * 100); $("vSelOpacity").textContent = "applies to all";
+      return;
+    }
+    $("selEnabled").indeterminate = false;
+    $("selName").textContent = p.id;
+    $("selInfo").textContent = (p.info || []).slice(1).join("\n");
+    const mat = effective(p, "material"), mp = pendingValue(p.id, "material") !== undefined;
+    $("selMaterial").textContent = (mat || "— none: choose one —") + (mp ? "   (pending)" : "");
+    $("selMaterial").classList.toggle("loud", mp);
+    const val = (key, fallback) => { const v = pendingValue(p.id, key); return v === undefined ? fallback : (v === null ? "" : v); };
+    const moveOp = S.pending.find(o => o.op === "move" && o.target === p.id);
+    if (!p.cad) {
+      const a = p.source.args || {};
+      $("selPos").value = moveOp ? moveOp.position.map(x => num(x, 6)).join(",") : val("position", a.position || "0,0,0");
+      $("selRot").value = moveOp ? "(pending move)" : val("rotation", a.rotation || "");
+      $("selPos").classList.toggle("pending", !!moveOp || pendingValue(p.id, "position") !== undefined);
+      $("selRot").classList.toggle("pending", !!moveOp || pendingValue(p.id, "rotation") !== undefined);
+    } else {
+      $("selOffset").value = moveOp ? "(pending move)" : val("offset", p.cad.offset || "");
+      $("selRotate").value = moveOp ? "(pending move)" : val("rotate", p.cad.rotate || "");
+      $("selOffset").classList.toggle("pending", !!moveOp || pendingValue(p.id, "offset") !== undefined);
+      $("selRotate").classList.toggle("pending", !!moveOp || pendingValue(p.id, "rotate") !== undefined);
+      $("selMode").value = val("mode", p.cad.mode);
+      $("selTol").value = val("tol", String(p.cad.tol));
+      $("selMode").classList.toggle("pending", pendingValue(p.id, "mode") !== undefined);
+    }
+    $("selEnabled").checked = effective(p, "enabled");
+    $("resetCad").hidden = !(p.cad && (p.cad.deviates || moveOp));
+    const own = S.opacity.has(p.id), a = own ? S.opacity.get(p.id) : p.color[3];
+    $("selOpacity").value = Math.round(a * 100); $("vSelOpacity").textContent = a.toFixed(2) + (own ? "" : " (file)");
+  }
+  const single = () => { const its = selItems(); return its.length === 1 ? its[0] : null; };
+  function onEnter(id, f) { $(id).addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); f($(id).value.trim()); } }); }
+  onEnter("selPos", v => { const it = single(); if (!it || !v) return; queueOp({ op: "set", target: it.p.id, key: "position", value: v }); previewTyped(it, v); });
+  onEnter("selRot", v => { const it = single(); if (!it || v === "(pending move)") return; queueOp(v ? { op: "set", target: it.p.id, key: "rotation", value: v } : { op: "unset", target: it.p.id, key: "rotation" }); });
+  onEnter("selOffset", v => { const it = single(); if (!it || v === "(pending move)") return; queueOp(v ? { op: "set", target: it.p.id, key: "offset", value: v } : { op: "unset", target: it.p.id, key: "offset" }); });
+  onEnter("selRotate", v => { const it = single(); if (!it || v === "(pending move)") return; queueOp(v ? { op: "set", target: it.p.id, key: "rotate", value: v } : { op: "unset", target: it.p.id, key: "rotate" }); });
+  onEnter("selTol", v => { const it = single(); if (!it || !v) return; if (!(+v > 0)) { toast("tol must be a positive number (mm)", true); return; } queueOp({ op: "set", target: it.p.id, key: "tol", value: v }); });
+  $("selMode").addEventListener("change", () => { const it = single(); if (it) queueOp({ op: "set", target: it.p.id, key: "mode", value: $("selMode").value }); });
+  $("selEnabled").addEventListener("change", () => setEnabled(selItems().map(it => it.p), $("selEnabled").checked));
+  function setEnabled(ps, on) {
+    queueOps(ps.filter(p => effective(p, "enabled") !== on).map(p => on ? { op: "unset", target: p.id, key: "enabled" } : { op: "set", target: p.id, key: "enabled", value: "0" }));
+  }
+  function previewTyped(it, posText) {   // plain numbers can be previewed; expressions only after keeping
+    const v = posText.split(",").map(Number);
+    if (v.length !== 3 || v.some(x => !isFinite(x))) return;
+    const M = it.mesh.matrix.clone(); M.setPosition(v[0], v[1], v[2]); setItemMatrix(it, M);
+  }
+  $("resetCad").addEventListener("click", () => {
+    const ops = [];
+    for (const it of selItems()) {
+      if (!it.p.cad) continue;
+      S.pending = S.pending.filter(o => !(o.target === it.p.id && (o.op === "move" || o.key === "offset" || o.key === "rotate")));
+      const c = it.p.cad;
+      setItemMatrix(it, transformOf(c.import_transform).multiply(transformOf(c.cad_transform)).multiply(transformOf(c.local_frame)));
+      if (c.deviates) ops.push({ op: "unset", target: it.p.id, key: "offset" }, { op: "unset", target: it.p.id, key: "rotate" });
+    }
+    if (ops.length) queueOps(ops); else { S.proposal = null; updatePendingUI(); renderList(); showSelected(); paintAll(); }
+  });
+  $("selOpacity").addEventListener("input", () => { for (const it of selItems()) S.opacity.set(it.p.id, +$("selOpacity").value / 100); applyVisibility(); showSelected(); });
+  $("selClear").addEventListener("click", () => setSelection([], null));
+  $("moveBtn").addEventListener("click", () => startGizmo("translate"));
+  $("rotateBtn").addEventListener("click", () => startGizmo("rotate"));
+  $("selMaterial").addEventListener("click", e => { const its = selItems(); if (!its.length) return; const r = $("selMaterial").getBoundingClientRect(); openPicker(its.map(it => it.p), r.left, r.bottom + 4); e.stopPropagation(); });
+
+  // ============================================================ material picker (one part or the selection)
+  const COMMON = ["G4_Al", "G4_Cu", "G4_STAINLESS-STEEL", "G4_Fe", "G4_Ti", "G4_W", "G4_Pb", "G4_Si", "G4_KAPTON", "G4_MYLAR",
+    "G4_PLASTIC_SC_VINYLTOLUENE", "G4_POLYSTYRENE", "G4_POLYETHYLENE", "G4_TEFLON", "G4_BRASS", "G4_AIR", "G4_Galactic", "G4_WATER"];
+  const picker = { ps: [], items: [], act: 0 };
+  async function loadNist() { if (!S.nist) S.nist = (await api("/api/materials")).nist; return S.nist; }
+  async function openPicker(ps, x, y) {
+    if (!ps.length || dirtyBlock()) return;
+    try { await loadNist(); } catch (e) { toast(e.message, true); return; }
+    picker.ps = ps;
+    const pk = $("picker"); pk.hidden = false;
+    pk.style.left = Math.max(6, Math.min(x, window.innerWidth - 340)) + "px";
+    pk.style.top = Math.max(6, Math.min(y, window.innerHeight - 380)) + "px";
+    const mats = new Set(ps.map(p => effective(p, "material") || "none"));
+    $("pickTitle").textContent = ps.length === 1 ? `material of ${ps[0].id}` + (effective(ps[0], "material") ? ` (now ${effective(ps[0], "material")})` : " (none yet)")
+      : `material of ${ps.length} selected parts (now: ${mats.size === 1 ? [...mats][0] : mats.size + " different"})`;
+    $("pickInput").value = ""; renderPicker(); $("pickInput").focus();
+  }
+  function closePicker() { $("picker").hidden = true; picker.ps = []; }
+  function densityOf(name) {
+    const u = S.scene && S.scene.materials && S.scene.materials[name];
+    if (u) return u.density;
+    const n = S.nist && S.nist.find(m => m.name === name);
+    return n ? n.density : null;
+  }
+  function renderPicker() {
+    const q = $("pickInput").value.trim().toLowerCase();
+    const user = Object.values(S.scene.materials || {}).map(m => ({ name: m.name, density: m.density, user: true }));
+    const byName = new Map(S.nist.map(m => [m.name, m]));
+    const ordered = [...user, ...COMMON.filter(n => byName.has(n)).map(n => byName.get(n)), ...S.nist.filter(m => !COMMON.includes(m.name))];
+    picker.items = ordered.filter(m => !q || m.name.toLowerCase().includes(q)).slice(0, 200);
+    picker.act = 0;
+    const cur = picker.ps.length === 1 ? effective(picker.ps[0], "material") : null;
+    $("pickList").innerHTML = picker.items.map((m, i) => `<li data-i="${i}" class="${i === 0 ? "act" : ""} ${m.name === cur ? "cur" : ""}"><span>${esc(m.name)}${m.user ? " · defined in file" : ""}</span><span class="d">${m.density < 0.01 ? m.density.toExponential(2) : +m.density.toFixed(4)} g/cm³</span></li>`).join("") || "<li>no match</li>";
+  }
+  $("pickInput").addEventListener("input", renderPicker);
+  $("pickInput").addEventListener("keydown", e => {
+    const lis = $("pickList").querySelectorAll("li[data-i]");
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault(); if (!lis.length) return;
+      lis[picker.act].classList.remove("act"); picker.act = (picker.act + (e.key === "ArrowDown" ? 1 : lis.length - 1)) % lis.length;
+      lis[picker.act].classList.add("act"); lis[picker.act].scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter") { e.preventDefault(); choose(picker.act); }
+    else if (e.key === "Escape") closePicker();
+  });
+  $("pickList").addEventListener("click", e => { const li = e.target.closest("li[data-i]"); if (li) choose(+li.dataset.i); });
+  function choose(i) {
+    const m = picker.items[i], ps = picker.ps; if (!m || !ps.length) return;
+    closePicker();
+    const ops = ps.filter(p => effective(p, "material") !== m.name).map(p => ({ op: "set", target: p.id, key: "material", value: m.name }));
+    if (!ops.length) return;
+    queueOps(ops);
+    toast(`material ${m.name} for ${ops.length === 1 ? shortName(V.items.get(ops[0].target)) : ops.length + " parts"} (pending: review it in the Code tab)`);
+  }
+
+  // ============================================================ measuring (exact B-rep through the server)
+  const MZ = { mode: null, pts: [], group: null, temp: null, list: [], seq: 0, busy: false, hover: null };
+  const MODES = {
+    distance: { n: 2, hint: "distance: click two points" },
+    angle: { n: 3, hint: "angle: click three points (the angle is at the second)" },
+    faces: { n: 2, hint: "face angle: click two faces (plane normals, cylinder/cone axes)" },
+    size: { n: 1, hint: "dimensions: click a part" },
+  };
+  const SNAP_HINT = " · Shift: centre of a circle / axis of a cylinder · Alt: raw mesh point · Esc: stop";
+  function setMeasureMode(m) {
+    if (m && MZ.mode === m) m = null;
+    MZ.mode = m; MZ.pts = []; clearGroup(MZ.temp); MZ.hover = null;
+    for (const b of document.querySelectorAll("#measureModes button")) b.setAttribute("aria-pressed", b.dataset.m === m);
+    $("mhint").hidden = !m;
+    if (m) { stopGizmo(); $("mhint").textContent = MODES[m].hint + (m === "size" ? " · Esc: stop" : SNAP_HINT); $("info").hidden = true; }
+    $("c").style.cursor = m ? "crosshair" : "";
+  }
+  for (const b of document.querySelectorAll("#measureModes button")) b.addEventListener("click", () => setMeasureMode(b.dataset.m));
+  function clearGroup(g) { if (!g) return; while (g.children.length) { const c = g.children[0]; g.remove(c); disposeObj(c); } }
+  function disposeObj(o) { o.traverse(x => { if (x.geometry) x.geometry.dispose(); if (x.material) { if (x.material.map) x.material.map.dispose(); x.material.dispose(); } }); }
+  const mcolor = () => css("--meas") || "#e8590c";
+  function mDot(p, hollow) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), new THREE.MeshBasicMaterial({ color: new THREE.Color(mcolor()), depthTest: false, depthWrite: false, transparent: true, opacity: hollow ? 0.45 : 1 }));
+    m.position.copy(p); m.renderOrder = 3001; m.userData.px = hollow ? 6 : 4.5; return m;
+  }
+  function mLine(a, b, dashed) {
+    const g = new THREE.BufferGeometry().setFromPoints([a, b]);
+    const mat = new THREE.LineBasicMaterial({ color: new THREE.Color(mcolor()), depthTest: false, transparent: true, opacity: dashed ? 0.55 : 1 });
+    const l = new THREE.Line(g, mat); l.renderOrder = 3000; return l;
+  }
+  function mTag(text, p) {
+    const s = G4BL.label(THREE, text, 1, mcolor()); s.position.copy(p); s.renderOrder = 3002;
+    s.center.set(0.5, -0.35); s.userData.px = 15; s.userData.aspect = s.scale.x / s.scale.y; return s;
+  }
+  const tmpV = new THREE.Vector3();
+  function measureFrame() {   // constant on-screen size of dots and labels
+    const h = $("c").clientHeight || 800, k = 2 * Math.tan(V.camera.fov * Math.PI / 360) / h;
+    for (const g of [MZ.group, MZ.temp]) g.traverse(o => {
+      if (!o.userData.px) return;
+      const wpp = V.camera.position.distanceTo(o.getWorldPosition(tmpV)) * k, s = o.userData.px * wpp;
+      if (o.isSprite) o.scale.set(s * o.userData.aspect, s, 1); else o.scale.setScalar(s);
+    });
+  }
+  function measureHover(hit) {
+    if (!MZ.temp) return;
+    if (MZ.hover) { MZ.temp.remove(MZ.hover); disposeObj(MZ.hover); MZ.hover = null; }
+    if (!MZ.mode || !hit || MZ.mode === "size") return;
+    MZ.hover = mDot(hit.point, true); MZ.temp.add(MZ.hover);
+  }
+  const V3 = a => new THREE.Vector3(a[0], a[1], a[2]);
+  const fmtv = v => `(${f4(v.x)}, ${f4(v.y)}, ${f4(v.z)})`;
+  async function snapPoint(it, hit, e) {
+    const meshN = hit.face ? hit.face.normal.clone().transformDirection(it.mesh.matrixWorld) : null;
+    const base = { p: hit.point.clone(), kind: "on the mesh (not snapped)", dir: meshN, dirKind: "mesh normal", part: shortName(it), exact: false };
+    if (e.altKey) return base;
+    const wpp = V.camera.position.distanceTo(hit.point) * 2 * Math.tan(V.camera.fov * Math.PI / 360) / ($("c").clientHeight || 800);
+    let f;
+    try { f = await api("/api/measure", Object.assign({ what: "point", text: S.text, part: it.p.id, point: hit.point.toArray(), snap_mm: 12 * wpp }, matToOp(it.mesh.matrix))); }
+    catch (err) { toast("exact measurement failed: " + err.message, true); return base; }
+    if (!f.exact || !f.surface) return Object.assign(base, { kind: it.p.rep.type === "stl" ? "on the STL mesh (no exact geometry)" : base.kind });
+    const s = f.surface, sdir = s.normal ? V3(s.normal) : s.axis_dir ? V3(s.axis_dir) : null;
+    const out = { part: shortName(it), exact: true, dir: sdir || meshN, dirKind: s.normal ? "normal" : s.axis_dir ? "axis" : "mesh normal", surface: s.type };
+    if (e.shiftKey) {
+      if (f.edge && f.edge.type === "circle") return Object.assign(out, { p: V3(f.edge.centre), kind: `centre of a circular edge, r ${f4(f.edge.radius)}`, dir: V3(f.edge.axis), dirKind: "axis" });
+      if (s.axis_point) return Object.assign(out, { p: V3(s.axis_point), kind: `on the ${s.type.toLowerCase()} axis` + (s.radius ? `, r ${f4(s.radius)}` : "") });
+      if (s.centre) return Object.assign(out, { p: V3(s.centre), kind: `centre of the ${s.type.toLowerCase()}` + (s.radius ? `, r ${f4(s.radius)}` : "") });
+    }
+    if (f.vertex) return Object.assign(out, { p: V3(f.vertex.point), kind: "vertex (exact)" });
+    return Object.assign(out, { p: V3(s.point), kind: `on the ${s.type.toLowerCase()} surface (exact; the mesh was ${f4(s.dist)} mm away)` });
+  }
+  async function measureClick(e, hit, it) {
+    if (!it || MZ.busy) return;
+    if (MZ.mode === "size") { await addDimensions(it); return; }
+    MZ.busy = true;
+    try {
+      const sp = await snapPoint(it, hit, e);
+      if (!MZ.mode) return;
+      MZ.pts.push(sp);
+      MZ.temp.add(mDot(sp.p));
+      if (MZ.pts.length > 1) MZ.temp.add(mLine(MZ.pts[MZ.pts.length - 2].p, sp.p, true));
+      $("mhint").textContent = `${MODES[MZ.mode].hint}: ${MZ.pts.length} of ${MODES[MZ.mode].n} · ${sp.kind}` + SNAP_HINT;
+      if (MZ.pts.length === MODES[MZ.mode].n) { finishMeasure(); MZ.pts = []; clearGroup(MZ.temp); MZ.hover = null; $("mhint").textContent = MODES[MZ.mode].hint + SNAP_HINT; }
+    } finally { MZ.busy = false; }
+  }
+  function addMeasure(kind, objs, summary, detail) {
+    const g = new THREE.Group(); for (const o of objs) g.add(o); MZ.group.add(g);
+    MZ.list.push({ id: ++MZ.seq, kind, g, summary, detail });
+    renderMeasures();
+  }
+  function finishMeasure() {
+    const P = MZ.pts, pl = q => `${q.part}: ${q.kind}`;
+    if (MZ.mode === "distance") {
+      const a = P[0].p, b = P[1].p, d = b.clone().sub(a), L = d.length();
+      addMeasure("distance", [mLine(a, b), mDot(a), mDot(b), mTag(`${f4(L)} mm`, a.clone().add(b).multiplyScalar(0.5))],
+        `distance ${f4(L)} mm`, `Δx ${f4(d.x)} · Δy ${f4(d.y)} · Δz ${f4(d.z)} mm\nA ${fmtv(a)}  ${pl(P[0])}\nB ${fmtv(b)}  ${pl(P[1])}`);
+    } else if (MZ.mode === "angle") {
+      const [a, b, c] = P.map(q => q.p), u = a.clone().sub(b), v = c.clone().sub(b);
+      const ang = THREE.MathUtils.radToDeg(u.angleTo(v));
+      addMeasure("angle", [mLine(b, a), mLine(b, c), mDot(a), mDot(b), mDot(c), mTag(`${ang.toFixed(4)}°`, b)],
+        `angle ${ang.toFixed(4)}°`, `at B ${fmtv(b)}  ${pl(P[1])}\nA ${pl(P[0])}\nC ${pl(P[2])}`);
+    } else if (MZ.mode === "faces") {
+      const [q1, q2] = P;
+      if (!q1.dir || !q2.dir) { toast("no direction at one of the points", true); return; }
+      const ang = THREE.MathUtils.radToDeg(q1.dir.angleTo(q2.dir)), axes = q1.dirKind === "axis" || q2.dirKind === "axis";
+      const len = Math.max(2, q1.p.distanceTo(q2.p) * 0.25);
+      const tag = axes ? `${Math.min(ang, 180 - ang).toFixed(4)}° between axes` : `${ang.toFixed(4)}° between normals`;
+      addMeasure("face angle", [mLine(q1.p, q1.p.clone().addScaledVector(q1.dir, len)), mLine(q2.p, q2.p.clone().addScaledVector(q2.dir, len)), mDot(q1.p), mDot(q2.p),
+        mTag(tag, q1.p.clone().add(q2.p).multiplyScalar(0.5)), mLine(q1.p, q2.p, true)],
+        `face angle ${tag}`, `between the directions: ${ang.toFixed(4)}° (supplement ${(180 - ang).toFixed(4)}°)\n1 ${q1.part}: ${q1.surface || "mesh"} ${q1.dirKind} ${fmtv(q1.dir)}\n2 ${q2.part}: ${q2.surface || "mesh"} ${q2.dirKind} ${fmtv(q2.dir)}`);
+    }
+  }
+  async function addDimensions(it) {
+    const p = it.p, b = p.rep.bounds_local;
+    MZ.busy = true;
+    let world = null, exact = false;
+    try { const r = await api("/api/measure", Object.assign({ what: "dims", text: S.text, part: p.id }, matToOp(it.mesh.matrix))); if (r.exact) { world = r.world_bounds; exact = true; } }
+    catch (e) { /* fall back to the mesh */ }
+    finally { MZ.busy = false; }
+    if (!world) { const bx = new THREE.Box3().setFromObject(it.mesh); world = [bx.min.x, bx.min.y, bx.min.z, bx.max.x, bx.max.y, bx.max.z]; }
+    const objs = [];
+    let ownTxt = "";
+    if (b) {
+      const M = it.mesh.matrix, c = (x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(M);
+      const [x0, y0, z0, x1, y1, z1] = b, C = [c(x0, y0, z0), c(x1, y0, z0), c(x1, y1, z0), c(x0, y1, z0), c(x0, y0, z1), c(x1, y0, z1), c(x1, y1, z1), c(x0, y1, z1)];
+      for (const [i, j] of [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]) objs.push(mLine(C[i], C[j], !(i === 0 && (j === 1 || j === 3 || j === 4))));
+      objs.push(mTag(`${f4(x1 - x0)}`, C[0].clone().add(C[1]).multiplyScalar(0.5)), mTag(`${f4(y1 - y0)}`, C[0].clone().add(C[3]).multiplyScalar(0.5)), mTag(`${f4(z1 - z0)}`, C[0].clone().add(C[4]).multiplyScalar(0.5)));
+      ownTxt = `own frame: ${f4(x1 - x0)} × ${f4(y1 - y0)} × ${f4(z1 - z0)} mm${p.rep.mode === "exact" || p.cad ? " (exact)" : ""}`;
+    }
+    const w = world, vol = p.rep.volume, mat = effective(p, "material");
+    let massTxt = "";
+    if (vol && mat) { try { await loadNist(); } catch (e) { /* no densities */ } const rho = densityOf(mat); if (rho) massTxt = `\nmass ${(vol * rho / 1000).toFixed(4)} g (${mat}, ${rho} g/cm³)`; }
+    addMeasure("dimensions", objs, `dimensions of ${shortName(it)}`,
+      `${ownTxt}\nglobal axes: ${f4(w[3] - w[0])} × ${f4(w[4] - w[1])} × ${f4(w[5] - w[2])} mm ${exact ? "(exact B-rep)" : "(from the mesh)"}\n  x ${f4(w[0])} … ${f4(w[3])}\n  y ${f4(w[1])} … ${f4(w[4])}\n  z ${f4(w[2])} … ${f4(w[5])}` +
+      (vol ? `\nvolume ${vol.toFixed(4)} mm³${p.rep.mode === "exact" || p.cad ? " (exact)" : ""}` : "") + massTxt);
+  }
+  function renderMeasures() {
+    $("measureBox").hidden = !MZ.list.length;
+    $("measureCount").textContent = MZ.list.length ? String(MZ.list.length) : "";
+    $("measureList").innerHTML = MZ.list.slice().reverse().map(m => `<div class="m"><b>${esc(m.summary)}</b>\n${esc(m.detail)}<button class="x" type="button" data-id="${m.id}" title="remove">×</button></div>`).join("");
+  }
+  $("measureList").addEventListener("click", e => {
+    const b = e.target.closest("button[data-id]"); if (!b) return;
+    const k = MZ.list.findIndex(m => m.id === +b.dataset.id); if (k < 0) return;
+    MZ.group.remove(MZ.list[k].g); disposeObj(MZ.list[k].g); MZ.list.splice(k, 1); renderMeasures();
+  });
+  $("measureClear").addEventListener("click", () => { clearGroup(MZ.group); MZ.list = []; renderMeasures(); });
+  $("measureCopy").addEventListener("click", async () => {
+    const txt = MZ.list.map(m => `${m.summary}\n${m.detail}`).join("\n\n");
+    try { await navigator.clipboard.writeText(txt); toast("measurements copied"); } catch (e) { toast("the browser did not allow copying", true); }
+  });
+
+  // ============================================================ Geant4 jobs (run / check geometry / build the runner)
+  const J = { timer: null, tracks: null, mark: null, overlaps: null };
+  const PDG_COLOR = { "-13": "#f08c00", "13": "#e8590c", "-11": "#1c7ed6", "11": "#15aabf", "22": "#fab005", "2212": "#c2255c", "2112": "#868e96" };
+  const NEUTRINO = new Set([12, -12, 14, -14, 16, -16]);
+  function initRunPanel(job) {
+    const r = S.scene.run || {};
+    $("runEvents").value = r.events != null ? r.events : 1000;
+    $("runThreads").value = r.threads != null ? r.threads : 1;
+    J.tracks = new THREE.Group(); V.scene3.add(J.tracks);
+    J.markGroup = new THREE.Group(); V.scene3.add(J.markGroup);
+    showJob(job || { state: "idle", accrun: S.config.accrun });
+    if (job && ["done", "failed", "stopped"].includes(job.state)) finishJob(job);
+  }
+  async function startJob(kind) {
+    if (kind !== "build") {
+      if (S.dirty) { toast("save the code first: Geant4 runs the saved file", true); return; }
+      if (S.pending.length) { toast("keep or discard the changes from the 3D view first: Geant4 runs the saved file", true); return; }
+    }
+    const body = { kind };
+    if (kind === "run") {
+      const ev = +$("runEvents").value, th = +$("runThreads").value;
+      if (!(ev >= 1) || !Number.isInteger(ev) || !(th >= 1) || !Number.isInteger(th)) { toast("events and threads must be positive integers", true); return; }
+      body.events = ev; body.threads = th;
+    } else if (kind === "check") body.threads = 1;
+    try { const st = await api("/api/job", body); showJob(st); pollJob(); }
+    catch (e) { toast(e.message, true); }
+  }
+  function pollJob() {
+    clearTimeout(J.timer);
+    J.timer = setTimeout(async () => {
+      let st;
+      try { st = await api("/api/job"); } catch (e) { pollJob(); return; }
+      showJob(st);
+      if (st.state === "running") pollJob(); else finishJob(st);
+    }, 600);
+  }
+  function showJob(st) {
+    const running = st.state === "running";
+    const what = { run: "simulation", check: "geometry check", build: "building the runner" }[st.kind] || "";
+    $("runState").textContent = running ? `${what} running…` : st.state === "idle" ? "" : `${what}: ${st.state}`;
+    $("runBtn").disabled = $("checkBtn").disabled = running || !st.accrun;
+    $("stopBtn").hidden = !running || st.kind === "build";
+    $("buildBtn").hidden = !!st.accrun || running;
+    $("runBarBox").hidden = !(running && st.kind === "run" && st.total);
+    if (st.total) $("runBar").style.width = `${Math.min(100, 100 * st.progress / st.total)}%`;
+    const tail = (st.log || []).filter(l => !/^\s*$/.test(l) && !/G4WT\d+ > ###/.test(l)).slice(-4).join("\n");
+    let head = "";
+    if (!st.accrun && !running) head = "The Geant4 runner is not built yet.";
+    else if (running && st.kind === "run") head = `event ${st.progress} of ${st.total}`;
+    $("runInfo").textContent = [head, tail].filter(Boolean).join("\n");
+  }
+  async function finishJob(st) {
+    if (st.kind === "build") {
+      S.config.accrun = st.state === "done";
+      toast(st.state === "done" ? "the Geant4 runner is built" : "building the runner failed (see the log in the panel)", st.state !== "done");
+      return;
+    }
+    const md = st.metadata;
+    if (md) {
+      const lines = [`${st.kind === "run" ? `${md.events} events in ${md.run_seconds.toFixed(2)} s · ${md.threads} thread(s) · seed ${md.seed} · ${md.physics}` : "geometry built"} · ${md.volumes} volumes (${md.geometry_seconds.toFixed(1)} s)`];
+      if (md.facets_rejected) lines.push(`WARNING: ${md.facets_rejected} mesh facets rejected by Geant4`);
+      if (st.out) lines.push(`output: ${st.out}`);
+      $("runInfo").textContent = lines.join("\n") + (st.state !== "done" ? "\n" + (st.log || []).slice(-3).join("\n") : "");
+    }
+    J.overlaps = st.overlaps;
+    renderOverlaps();
+    if (st.kind === "run" && st.state === "done") {
+      try { const r = await api("/api/job?tracks=1"); drawTracks(r.tracks || []); } catch (e) { /* no tracks */ }
+    }
+  }
+  function renderOverlaps() {
+    const ov = J.overlaps;
+    $("ovBox").hidden = !ov;
+    if (!ov) return;
+    const all = $("ovAll").checked, deep = ov.overlaps.filter(o => o.above_tolerance);
+    const list = all ? ov.overlaps : deep;
+    $("ovTitle").textContent = deep.length ? `${deep.length} overlapping pair${deep.length === 1 ? "" : "s"} deeper than ${ov.tolerance_mm} mm` : `no overlaps deeper than ${ov.tolerance_mm} mm`;
+    const nm = id => { const it = V.items.get(id); return it ? shortName(it) : id; };
+    $("ovList").innerHTML = list.slice(0, 300).map((o, i) => `<div class="m ov${o.above_tolerance ? "" : " small"}" data-i="${ov.overlaps.indexOf(o)}"><b>${o.depth_mm.toFixed(4)} mm</b>  ${esc(nm(o.a))}\n  ↔ ${esc(nm(o.b))}</div>`).join("")
+      + (list.length > 300 ? `<div class="m">… ${list.length - 300} more</div>` : "")
+      + `<div class="v" style="padding:4px 2px">${ov.points_per_volume} surface points per volume, ${ov.seconds.toFixed(1)} s. Depth: how far a surface point of one part lies inside the other.</div>`;
+  }
+  $("ovAll").addEventListener("change", renderOverlaps);
+  $("ovList").addEventListener("click", e => {
+    const el = e.target.closest("[data-i]"); if (!el) return;
+    const o = J.overlaps.overlaps[+el.dataset.i], ids = [o.a, o.b].filter(id => V.items.has(id));
+    setSelection(ids, ids[0]); isolate(ids);
+    while (J.markGroup.children.length) { const c = J.markGroup.children[0]; J.markGroup.remove(c); disposeObj(c); }
+    const p = new THREE.Vector3(...o.where), d = mDot(p); d.userData.px = 7; J.markGroup.add(d, mTag(`${o.depth_mm.toFixed(4)} mm`, p));
+  });
+  function drawTracks(tracks) {
+    while (J.tracks.children.length) { const c = J.tracks.children[0]; J.tracks.remove(c); disposeObj(c); }
+    let n = 0;
+    for (const tr of tracks) {
+      if (NEUTRINO.has(tr.pdg) || tr.n < 2) continue;
+      const bin = atob(tr.xyz), u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(u.buffer), 3));
+      const col = PDG_COLOR[String(tr.pdg)] || "#adb5bd";
+      const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: new THREE.Color(col), transparent: true, opacity: tr.pdg === 22 ? 0.35 : 0.9 }));
+      line.renderOrder = 5; J.tracks.add(line); n++;
+    }
+    J.tracks.visible = $("showTracks").checked;
+    $("trkRow").hidden = n === 0;
+    $("trkCount").textContent = `${n} tracks of ${new Set(tracks.map(t => t.event)).size} events; μ⁺ orange, e⁺ blue, e⁻ cyan, γ yellow`;
+  }
+  $("showTracks").addEventListener("change", () => { J.tracks.visible = $("showTracks").checked; });
+  $("runBtn").addEventListener("click", () => startJob("run"));
+  $("checkBtn").addEventListener("click", () => startJob("check"));
+  $("buildBtn").addEventListener("click", () => startJob("build"));
+  $("stopBtn").addEventListener("click", async () => { try { showJob(await api("/api/job-stop", {})); } catch (e) { toast(e.message, true); } });
+
+  // ============================================================ code tab
+  function lineSeverity() {
+    const m = new Map();
+    for (const d of (S.scene ? S.scene.diagnostics : [])) { const cur = m.get(d.line); if (cur !== "error") m.set(d.line, d.severity === "error" ? "error" : (cur || d.severity)); }
+    return m;
+  }
+  function hlValue(v) {
+    if (v.startsWith('"')) return `<span class="s">${esc(v)}</span>`;
+    return esc(v).replace(/(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)|((?<![A-Za-z_$])[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g, (m0, par, n) => par ? `<span class="p">${par}</span>` : `<span class="n">${n}</span>`);
+  }
+  function hlLine(line) {
+    let q = false, cut = line.length;
+    for (let i = 0; i < line.length; i++) { const c = line[i]; if (c === '"') q = !q; else if (c === "#" && !q) { cut = i; break; } }
+    const code = line.slice(0, cut), comment = line.slice(cut);
+    let out = "", first = true;
+    const re = /(\s+)|([^\s]+)/g; let m;
+    while ((m = re.exec(code))) {
+      if (m[1]) { out += m[1]; continue; }
+      const tok = m[2];
+      if (first) { out += `<span class="k">${esc(tok)}</span>`; first = false; continue; }
+      const eq = tok.indexOf("=");
+      if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tok.slice(0, eq))) out += `<span class="a">${esc(tok.slice(0, eq))}</span>=` + hlValue(tok.slice(eq + 1));
+      else out += hlValue(tok);
+    }
+    return out + (comment ? `<span class="c">${esc(comment)}</span>` : "");
+  }
+  function paintEditor() {
+    const ta = $("code"), lines = ta.value.split("\n"), sev = lineSeverity();
+    $("hl").innerHTML = lines.map((l, i) => { const s = sev.get(i + 1); return s === "error" ? `<span class="ln-e">${hlLine(l) || " "}</span>` : s === "warning" ? `<span class="ln-w">${hlLine(l) || " "}</span>` : hlLine(l); }).join("\n") + "\n";
+    $("gutter").innerHTML = lines.map((_, i) => { const s = sev.get(i + 1); return s === "error" ? `<span class="e">● ${i + 1}</span>` : s === "warning" ? `<span class="w">● ${i + 1}</span>` : String(i + 1); }).join("\n");
+  }
+  function diffLine(no, text, cls) { return `<div class="l ${cls}"><span class="no">${no + 1}</span><span class="tx">${hlLine(text) || " "}</span></div>`; }
+  function renderDiagnostics() {
+    const ds = S.scene ? S.scene.diagnostics : [];
+    $("diags").innerHTML = ds.map((d, i) => `<div class="${d.severity}" data-i="${i}"><b>${d.severity}</b> line ${d.line}: ${esc(d.message)}</div>`).join("") || `<div class="info"><b>ok</b> no problems found</div>`;
+  }
+  $("diags").addEventListener("click", e => { const el = e.target.closest("[data-i]"); if (!el) return; const d = S.scene.diagnostics[+el.dataset.i]; gotoLine(d.line); });
+  function gotoLine(line) {
+    setTab("code"); setCodeView("editor");
+    const ta = $("code"), lines = ta.value.split("\n"); let pos = 0;
+    for (let i = 0; i < line - 1 && i < lines.length; i++) pos += lines[i].length + 1;
+    ta.focus(); ta.setSelectionRange(pos, pos + (lines[line - 1] || "").length);
+    $("codewrap").scrollTop = Math.max(0, (line - 6) * 20);
+  }
+  async function setCodeView(v) {
+    if (v !== "editor" && !S.pending.length) v = "editor";
+    S.codeView = v;
+    for (const b of document.querySelectorAll("#codeViews button")) b.setAttribute("aria-pressed", b.dataset.v === v);
+    $("editor").hidden = v !== "editor"; $("diffView").hidden = v === "editor";
+    if (v === "editor") { renderCode(); return; }
+    const p = await ensureProposal(); if (!p) return;
+    const text = v === "before" ? p.before : p.after, changed = new Set(v === "before" ? p.before_changed : p.after_changed), cls = v === "before" ? "old" : "new";
+    $("diffView").innerHTML = text.split("\n").map((l, i) => diffLine(i, l, changed.has(i) ? cls : "")).join("");
+    $("codeInfo").textContent = v === "before" ? "the file as it is now; lines the changes touch are marked" : `the file with all ${p.changes.length} change${p.changes.length === 1 ? "" : "s"}; changed lines are highlighted`;
+    const firstEl = $("diffView").querySelector(".l." + cls); if (firstEl) firstEl.scrollIntoView({ block: "center" });
+  }
+  for (const b of document.querySelectorAll("#codeViews button")) b.addEventListener("click", () => setCodeView(b.dataset.v));
+  function renderCode() {
+    const ta = $("code");
+    if (ta.value !== S.text) ta.value = S.text;
+    paintEditor(); renderDiagnostics();
+    if (S.codeView === "editor") $("codeInfo").textContent = S.pending.length ? "read-only while changes from the 3D view are pending" : (S.dirty ? "unsaved changes (Ctrl+S saves)" : "saved");
+  }
+  let compileTimer = null;
+  $("code").addEventListener("input", () => {
+    S.text = $("code").value; S.dirty = S.text !== S.saved; paintEditor(); updateSaveBtn();
+    clearTimeout(compileTimer); compileTimer = setTimeout(compileNow, 350);
+  });
+  $("code").addEventListener("keydown", e => {
+    if (e.key === "Tab" && !$("code").readOnly) { e.preventDefault(); document.execCommand("insertText", false, "  "); }
+  });
+  async function compileNow() {
+    const seq = ++S.compileSeq;
+    try {
+      const res = await api("/api/compile", { text: S.text, have: Object.keys(S.solids) });
+      if (seq !== S.compileSeq) return;
+      loadScene(res.scene);
+    } catch (e) { if (seq === S.compileSeq) toast("compile failed: " + e.message, true); }
+  }
+  function updateSaveBtn() { $("saveBtn").hidden = !S.dirty; renderStatus(); if (S.codeView === "editor") $("codeInfo").textContent = S.dirty ? "unsaved changes (Ctrl+S saves)" : "saved"; }
+  async function save() {
+    if (!S.dirty) return;
+    try {
+      const res = await api("/api/save", { text: S.text, base_mtime: S.mtime, have: Object.keys(S.solids) });
+      S.saved = S.text; S.mtime = res.mtime; S.dirty = false; updateSaveBtn(); loadScene(res.scene); toast("saved");
+    } catch (e) { toast(e.message, true); }
+  }
+  $("saveBtn").addEventListener("click", save);
+  function renderStatus() {
+    if (!S.scene) return;
+    const ds = S.scene.diagnostics, e = ds.filter(d => d.severity === "error").length, w = ds.filter(d => d.severity === "warning").length;
+    $("status").innerHTML = `${S.scene.placements.length} parts · <span class="${e ? "e" : ""}">${e} error${e === 1 ? "" : "s"}</span> · <span class="${w ? "w" : ""}">${w} warning${w === 1 ? "" : "s"}</span>${S.dirty ? " · unsaved" : ""}`;
+  }
+  $("status").addEventListener("click", () => { setTab("code"); setCodeView("editor"); });
+
+  // ============================================================ CAD tab
+  function renderCad() {
+    if (!S.scene) return;
+    const imps = S.scene.imports, t = $("impTable");
+    if (!imps.length) { t.innerHTML = "<tr><td>No CAD imports in this file. Add one with <code>import path/to/file.step name=… material=…</code>.</td></tr>"; }
+    else {
+      t.innerHTML = `<tr><th>import</th><th>file</th><th>parts</th><th>exact</th><th>triangles</th><th>worst deviation</th><th>over tol</th><th>open meshes</th><th>max |ΔV|</th><th>CAD file tolerance</th><th>checksum</th><th></th></tr>` +
+        imps.map(i => {
+          const changed = S.importChanged.has(i.id);
+          const pin = i.pinned ? (i.pin_ok ? `pinned ${esc(i.pinned)}` : `<span class="changed">pinned ${esc(i.pinned)} ≠ file</span>`) : "not pinned";
+          return `<tr><td><b>${esc(i.id)}</b><br><span class="v">line ${i.line} · tol ${i.tol} mm · mode ${esc(i.mode)}</span></td>
+            <td>${esc(i.file)}<br><span class="v">${i.format.toUpperCase()} · ${(i.size / 1e6).toFixed(2)} MB</span>${changed ? '<br><span class="changed">changed on disk</span>' : ""}</td>
+            <td class="num">${i.parts}</td><td class="num">${i.exact}</td><td class="num">${i.ntri.toLocaleString()}</td>
+            <td class="num ${i.worst_deviation > i.tol * (1 + 1e-9) ? "bad" : "good"}">${i.format === "stl" ? "—" : i.worst_deviation.toFixed(4) + " mm"}</td>
+            <td class="num ${i.tol_misses ? "bad" : ""}">${i.tol_misses}</td><td class="num ${i.not_watertight ? "bad" : ""}">${i.not_watertight}</td>
+            <td class="num">${i.format === "stl" ? "—" : i.max_dvol_pct.toFixed(4) + " %"}</td>
+            <td class="num ${i.max_brep_tolerance > i.tol ? "bad" : ""}" title="largest edge/vertex tolerance stored in the STEP file: its own accuracy">${i.format === "stl" || i.max_brep_tolerance === undefined ? "—" : i.max_brep_tolerance.toFixed(4) + " mm"}</td>
+            <td><span class="v">${esc(i.sha.slice(0, 12))}</span><br>${pin}</td>
+            <td><div class="actions">
+              <button class="btn" data-act="open" data-id="${esc(i.id)}" type="button">Open in CAD</button>
+              ${i.pinned && i.pinned === i.sha.slice(0, 12) ? "" : `<button class="btn" data-act="pin" data-id="${esc(i.id)}" type="button">Pin this version</button>`}
+              ${changed ? `<button class="btn loud" data-act="compare" data-id="${esc(i.id)}" type="button">Compare with the file on disk</button>` : ""}
+            </div></td></tr>`;
+        }).join("");
+    }
+    const cmd = S.config.cad_command;
+    $("cadTool").innerHTML = cmd ? `Configured: <code>${esc(cmd)}</code> (<code>{file}</code> is replaced by the imported file).`
+      : `No local CAD tool configured. Start Accelotl with <code>ACCELOTL_CAD_COMMAND="freecad {file}"</code> (or put <code>{"cad_command": "…"}</code> in <code>~/.config/accelotl/config.json</code>) to open imported files from here.`;
+  }
+  $("impTable").addEventListener("click", async e => {
+    const b = e.target.closest("button[data-act]"); if (!b) return;
+    const imp = S.scene.imports.find(i => i.id === b.dataset.id); if (!imp) return;
+    if (b.dataset.act === "open") {
+      if (imp.cad && /^https?:\/\//.test(imp.cad)) { window.open(imp.cad, "_blank", "noopener"); return; }
+      try { const r = await api("/api/open-cad", { import: imp.id }); toast("started: " + r.command); } catch (err) { toast(err.message, true); }
+    } else if (b.dataset.act === "pin") {
+      queueOp({ op: "set_import", target: imp.id, key: "sha", value: imp.sha.slice(0, 12), label: `pin ${imp.file} to its current version (sha ${imp.sha.slice(0, 12)})` });
+      openReview();
+    } else if (b.dataset.act === "compare") {
+      try {
+        const r = await api("/api/cad-report", { import: imp.id, have: Object.keys(S.solids) });
+        S.cadReport = r;
+        $("cadChange").hidden = false;
+        $("cadChangeTitle").textContent = `${imp.file} changed on disk`;
+        $("cadChangeText").textContent = r.rows.length ? `${r.rows.length} part${r.rows.length === 1 ? "" : "s"} differ from the version the simulation used:` : "The geometry is identical (only the file changed).";
+        $("cadChangeTable").innerHTML = r.rows.length ? `<tr><th>part</th><th>change</th><th>moved</th><th>rotated</th><th>volume</th></tr>` + r.rows.map(x =>
+          `<tr><td>${esc(x.id)}</td><td>${x.change}</td><td class="num">${x.moved_mm !== undefined ? x.moved_mm.toFixed(4) + " mm" : ""}</td><td>${x.rotated ? "yes" : ""}</td><td class="num">${x.dvol_pct !== undefined ? x.dvol_pct.toFixed(4) + " %" : ""}</td></tr>`).join("") : "";
+      } catch (err) { toast(err.message, true); }
+    }
+  });
+  $("cadUseNew").addEventListener("click", async () => {
+    const r = S.cadReport; if (!r) return;
+    try {
+      await api("/api/cad-accept", {});
+      S.importChanged.delete(r.import.id); $("cadDot").hidden = S.importChanged.size === 0;
+      $("cadChange").hidden = true; loadScene(r.scene);
+      if (r.import.pinned && r.import.pinned !== r.import.sha.slice(0, 12)) {
+        queueOp({ op: "set_import", target: r.import.id, key: "sha", value: r.import.sha.slice(0, 12), label: `pin ${r.import.file} to the new version (sha ${r.import.sha.slice(0, 12)})` });
+        openReview();
+      } else toast("now using the new CAD version");
+    } catch (err) { toast(err.message, true); }
+  });
+  async function doExport(fmt) {
+    if (S.dirty) { toast("save first: the export uses the saved file", true); return; }
+    try {
+      toast(`exporting ${fmt.toUpperCase()}…`);
+      const r = await api("/api/export", { format: fmt, text: S.saved });
+      const div = document.createElement("div");
+      div.innerHTML = `<a href="/api/download?f=${encodeURIComponent(r.file)}">${esc(r.file)}</a> <span class="v">${esc(r.path)}</span>` + (r.notes.length ? `<br><span class="v">${r.notes.map(esc).join("<br>")}</span>` : "");
+      $("exports").prepend(div);
+    } catch (e) { toast(e.message, true); }
+  }
+  $("expStep").addEventListener("click", () => doExport("step"));
+  $("expStl").addEventListener("click", () => doExport("stl"));
+
+  // ============================================================ polling (external edits, CAD files)
+  async function poll() {
+    let r;
+    try { r = await api("/api/poll"); } catch (e) { return; }
+    if (S.mtime !== null && Math.abs(r.mtime - S.mtime) > 1e-6) {
+      if (!S.dirty && !S.pending.length) { await reload(); toast("the file was changed outside Accelotl and has been reloaded"); }
+      else if (!S.externalWarned) { S.externalWarned = true; toast("the file was changed outside Accelotl; saving now would be refused — reload the page to get the new version", true); }
+    }
+    let any = false;
+    for (const i of r.imports) if (i.changed && !S.importChanged.has(i.id)) { S.importChanged.add(i.id); any = true; }
+    $("cadDot").hidden = S.importChanged.size === 0;
+    if (any) { toast("an imported CAD file changed on disk — see the CAD tab"); if (S.tab === "cad") renderCad(); }
+  }
+  async function reload() {
+    const st = await api("/api/state");
+    S.text = S.saved = st.text; S.mtime = st.mtime; S.dirty = false; S.externalWarned = false;
+    loadScene(st.scene); updateSaveBtn(); renderCode();
+  }
+
+  // ============================================================ keyboard, theme, start
+  window.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); return; }
+    if (e.key === "Escape") {
+      if (!$("picker").hidden) { closePicker(); return; }
+      if (!$("reviewModal").hidden) { $("reviewModal").hidden = true; S.review = null; return; }
+      if (!$("ctx").hidden) { $("ctx").hidden = true; return; }
+      if (V.tc && V.tc.object) { stopGizmo(); return; }
+      if (MZ.mode) { if (MZ.pts.length) { MZ.pts = []; clearGroup(MZ.temp); MZ.hover = null; $("mhint").textContent = MODES[MZ.mode].hint + SNAP_HINT; } else setMeasureMode(null); return; }
+      if (section.active) { closeSection(); return; }
+      if (S.isolated) { isolate(null); return; }
+      return;
+    }
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || S.tab !== "sim") return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); selectAll(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const its = selItems();
+    if (e.key === "g" || e.key === "G") startGizmo("translate");
+    else if (e.key === "r" || e.key === "R") startGizmo("rotate");
+    else if ((e.key === "f" || e.key === "F") && its.length) flyToItems(its);
+    else if (e.key === "h" && its.length) setHidden(its.map(it => it.p.id), true);
+    else if (e.key === "H") { S.hidden.clear(); isolate(null); }
+    else if ((e.key === "i" || e.key === "I") && its.length) { if (S.isolated && its.every(it => S.isolated.has(it.p.id)) && S.isolated.size === its.length) isolate(null); else isolate(its.map(it => it.p.id)); }
+    else if (e.key === "m" || e.key === "M") setMeasureMode("distance");
+  });
+  const THEMES = ["auto", "light", "dark"];
+  function setTheme(t) { if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t); store("accelotl-theme", t); applyTheme(); }
+  $("themeBtn").addEventListener("click", () => { const cur = document.documentElement.getAttribute("data-theme") || "auto"; setTheme(THEMES[(THEMES.indexOf(cur) + 1) % 3]); });
+  const savedTheme = store("accelotl-theme"); if (savedTheme && savedTheme !== "auto") document.documentElement.setAttribute("data-theme", savedTheme);
+
+  window.ACCELOTL_DEBUG = { S, V, MZ, J };      // for tests and the browser console
+  async function start() {
+    try {
+      const st = await api("/api/state");
+      S.path = st.path; S.config = st.config || {}; S.text = S.saved = st.text; S.mtime = st.mtime;
+      $("filePath").textContent = st.path; document.title = `${st.scene.title} · Accelotl`;
+      $("loadingText").textContent = `building ${st.scene.placements.length} parts…`;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      initView();
+      loadScene(st.scene);
+      renderCode();
+      initRunPanel(st.job);
+      if (st.job && st.job.state === "running") pollJob();
+      setInterval(poll, 2500);
+    } catch (err) {
+      const box = $("loading"); box.classList.add("err"); box.hidden = false;
+      $("loadingText").textContent = "could not start:\n" + (err && err.message || err);
+      console.error(err);
+    }
+  }
+  start();
+})();

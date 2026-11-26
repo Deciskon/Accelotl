@@ -1,0 +1,13 @@
+# The smallest complete simulation: a muon gun through an aluminium tube, a scintillator plate that
+# records energy deposits and two virtual detectors. Runs in seconds: ./acc run examples/minimal/minimal.acc
+world material=G4_Galactic
+material Scint density=1.032 elements=C:9,H:10
+
+part pipe tubs rIn=10 rOut=12 length=200 material=G4_Al
+part plate box size=60,60,5 material=Scint position=0,0,150 rotation=Y(30) sensitive=edep
+virtualdetector upstream tubs rOut=50 length=0.01 position=0,0,-120
+virtualdetector downstream tubs rOut=50 length=0.01 position=0,0,200
+
+beam particle=mu+ momentum=28 position=0,5,-150 direction=0,0,1
+physics FTFP_BERT
+run events=2000 threads=4 seed=12345 tracks=10
