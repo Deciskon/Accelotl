@@ -144,6 +144,39 @@ class CompileAndEdit(unittest.TestCase):
         m2 = self.compile(new)
         self.assertFalse(next(p for p in m2.placements if p.id == "pipe").enabled)
 
+    def test_colours_default_to_the_material_and_are_kept_in_the_code(self):
+        from accelotl import materials
+        m = self.compile(SRC)
+        sc = compiler.scene(m, "x.acc", "/tmp/x.acc")
+        idx = {p["id"]: p for p in sc["placements"]}
+        al = materials.display_color("G4_Al", 2.699)
+        self.assertEqual((idx["pipe"]["color"], idx["pipe"]["default_color"], idx["pipe"]["color_set"]), (al, al, False))
+        # a colour chosen in the GUI: color="#rrggbb" (quoted: # starts a comment), back to the default by removing it
+        new = edits.accept(SRC, [{"op": "set", "target": "pipe", "key": "color", "value": "#ff8800"}], [0], idx, m.params)
+        self.assertIn('material=G4_Al color="#ff8800"', new)
+        p2 = next(p for p in self.compile(new).placements if p.id == "pipe")
+        self.assertEqual([round(c * 255) for c in p2.color], [255, 136, 0, 255])
+        self.assertTrue(p2.color_set)
+        sc2 = compiler.scene(self.compile(new), "x.acc", "/tmp/x.acc")
+        idx2 = {p["id"]: p for p in sc2["placements"]}
+        back = edits.accept(new, [{"op": "unset", "target": "pipe", "key": "color"}], [0], idx2, m.params)
+        self.assertNotIn("color=", back.split("part pipe")[1].split("\n")[0])
+
+    def test_trajectory_colours(self):
+        m = self.compile(SRC)
+        idx = {p["id"]: p for p in compiler.scene(m, "x", "x")["placements"]}
+        new = edits.accept(SRC, [{"op": "trajectories", "value": "mu+:#ff8800,e-:#00aaff"}], [0], idx, m.params)
+        self.assertIn('trajectories colors="mu+:#ff8800,e-:#00aaff"', new)
+        sc = compiler.scene(self.compile(new), "x", "x")
+        self.assertEqual(sc["trajectories"]["colors"]["mu+"], [1.0, 136 / 255, 0.0])
+        again = edits.accept(new, [{"op": "trajectories", "value": "e-:#00aaff"}], [0], idx, m.params)
+        self.assertEqual(again.count("trajectories"), 1)
+        self.assertIn('trajectories colors="e-:#00aaff"', again)
+        gone = edits.accept(again, [{"op": "trajectories", "value": ""}], [0], idx, m.params)
+        self.assertNotIn("trajectories", gone)
+        m3 = self.compile(SRC + 'trajectories colors="mu+:#zz0000"\n')
+        self.assertTrue(any("particle:#rrggbb" in d.message for d in m3.diagnostics if d.severity == "error"))
+
     def test_move_roundtrip_through_text(self):
         m = self.compile(SRC)
         idx = {p["id"]: p for p in compiler.scene(m, "x", "x")["placements"]}

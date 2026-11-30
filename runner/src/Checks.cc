@@ -1,4 +1,5 @@
 #include "Checks.hh"
+#include "G4IonisParamMat.hh"
 
 #ifdef ACCRUN_GDML
 #include "G4GDMLParser.hh"
@@ -61,21 +62,34 @@ int checkOverlaps(const DetectorConstruction& det, int points, double tolMm, con
   std::vector<Box> boxes;
   for (const auto& v : vols) boxes.push_back(worldBox(v));
   struct Found { double depth = 0; G4ThreeVector where; long count = 0; };
-  std::map<std::pair<int, int>, Found> pairs;       // (i, j): a surface point of i lies inside j (j = -1: outside the world)
+  // (i, j): a surface point of i lies inside its sibling j, or outside its mother j (j = -1: outside the world).
+  // As in Geant4, a daughter inside its mother is correct; volumes in different mothers cannot touch.
+  std::map<std::pair<int, int>, Found> pairs;
   const double tol = tolMm * mm;
   for (std::size_t i = 0; i < vols.size(); ++i) {
     const auto& a = vols[i];
     for (int k = 0; k < points; ++k) {
       const G4ThreeVector g = a.rot * a.solid->GetPointOnSurface() + a.pos;
-      if (world->Inside(g) != kInside) {
+      if (a.parent < 0 && world->Inside(g) != kInside) {
         const double d = world->Inside(g) == kOutside ? world->DistanceToIn(g) : 0.;
         auto& f = pairs[{static_cast<int>(i), -1}];
         if (d >= f.depth) { f.depth = d; f.where = g; }
         ++f.count;
         continue;
       }
+      if (a.parent >= 0) {
+        const auto& m = vols[static_cast<std::size_t>(a.parent)];
+        const G4ThreeVector l = m.rot.inverse() * (g - m.pos);
+        if (m.solid->Inside(l) == kOutside) {
+          const double d = m.solid->DistanceToIn(l);
+          auto& f = pairs[{static_cast<int>(i), a.parent}];
+          if (d >= f.depth) { f.depth = d; f.where = g; }
+          ++f.count;
+          continue;
+        }
+      }
       for (std::size_t j = 0; j < vols.size(); ++j) {
-        if (j == i || !inBox(boxes[j], g, tol)) continue;
+        if (j == i || vols[j].parent != a.parent || !inBox(boxes[j], g, tol)) continue;
         const auto& b = vols[j];
         const G4ThreeVector l = b.rot.inverse() * (g - b.pos);
         if (b.solid->Inside(l) != kInside) continue;
@@ -113,14 +127,16 @@ void dumpGeometry(const DetectorConstruction& det, const std::string& jsonPath) 
   o << std::setprecision(17) << "{\"volumes\": [";
   bool first = true;
   for (const auto& v : det.Placed()) {
-    const G4RotationMatrix R = v.pv->GetObjectRotationValue();
-    const G4ThreeVector t = v.pv->GetObjectTranslation();
+    const G4RotationMatrix& R = v.rot;              // global, also for daughters (their PV holds the local placement)
+    const G4ThreeVector& t = v.pos;
     const G4Material* m = v.lv->GetMaterial();
-    o << (first ? "\n  " : ",\n  ") << "{\"id\": \"" << jsonEscape(v.id) << "\", \"copy\": " << v.pv->GetCopyNo()
+    o << (first ? "\n  " : ",\n  ") << "{\"id\": \"" << jsonEscape(v.id) << "\", \"copy\": " << v.pv->GetCopyNo() << ", \"parent\": " << v.parent
       << ", \"rotation\": [" << R.xx() << ", " << R.xy() << ", " << R.xz() << ", " << R.yx() << ", " << R.yy() << ", " << R.yz()
       << ", " << R.zx() << ", " << R.zy() << ", " << R.zz() << "], \"position\": [" << t.x() / mm << ", " << t.y() / mm << ", " << t.z() / mm
       << "], \"solid\": \"" << v.solid->GetEntityType() << "\", \"volume_mm3\": " << const_cast<G4VSolid*>(v.solid)->GetCubicVolume() / mm3
       << ", \"material\": \"" << jsonEscape(m->GetName()) << "\", \"density\": " << m->GetDensity() / (g / cm3)
+      << ", \"mee_eV\": " << m->GetIonisation()->GetMeanExcitationEnergy() / eV << ", \"temperature_K\": " << m->GetTemperature() / kelvin
+      << ", \"pressure_Pa\": " << m->GetPressure() / hep_pascal << ", \"state\": " << static_cast<int>(m->GetState())
       << ", \"sensitive\": \"" << v.role << "\"}";
     first = false;
   }

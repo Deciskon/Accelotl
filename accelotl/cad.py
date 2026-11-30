@@ -280,8 +280,29 @@ def brep_volume(shape):
     from OCP.GProp import GProp_GProps
     from OCP.BRepGProp import BRepGProp
     p = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, p)
+    # OCCT's default (Gauss) integration is EXACT for analytic and extruded surfaces, which primitive recognition
+    # relies on (1e-9); its adaptive mode is off by ~4e-9 there. Only free-form surfaces (B-spline, Bezier, offset,
+    # e.g. a scaled sphere, where the default is ~1e-3 off) are integrated adaptively, to 1e-9.
+    if _free_form(shape):
+        BRepGProp.VolumeProperties_s(shape, p, 1e-9)
+    else:
+        BRepGProp.VolumeProperties_s(shape, p)
     return p.Mass()
+
+
+def _free_form(shape):
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_BezierSurface, GeomAbs_BSplineSurface, GeomAbs_OffsetSurface, GeomAbs_OtherSurface
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    free = (GeomAbs_BezierSurface, GeomAbs_BSplineSurface, GeomAbs_OffsetSurface, GeomAbs_OtherSurface)
+    e = TopExp_Explorer(shape, TopAbs_FACE)
+    while e.More():
+        if BRepAdaptor_Surface(TopoDS.Face(e.Current())).GetType() in free:
+            return True
+        e.Next()
+    return False
 
 
 def brep_tolerance(shape):
@@ -596,6 +617,13 @@ def primitive_shape(kind, p):
             s = BRepAlgoAPI_Cut(s, BRepPrimAPI_MakeSphere(p["rIn"]).Shape()).Shape()
         return s
     return None
+
+
+def solid_shape(s):
+    """the exact B-rep of a scene solid; some imports (GDML) build it only on first use"""
+    if s.get("_shape") is None and s.get("_shape_fn") is not None:
+        s["_shape"] = s["_shape_fn"]()
+    return s.get("_shape")
 
 
 def mesh_shape(mesh):

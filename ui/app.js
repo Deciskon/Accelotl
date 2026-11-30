@@ -93,6 +93,7 @@
   function matrixOf(R, t) { return G4BL.matrix(THREE, R, t); }
   function transformOf(d) { return matrixOf(d.rotation, d.position); }
   function setItemMatrix(it, M) {
+    V.sectionStale = true;                         // caps follow moved parts (sectionFrame)
     it.mesh.matrix.copy(M); it.mesh.matrixWorldNeedsUpdate = true;
     if (it.edges) { it.edges.matrix.copy(M); it.edges.matrixWorldNeedsUpdate = true; }
   }
@@ -108,7 +109,10 @@
       const g = V.geomCache[k]; if (g) { g.geometry.dispose(); if (g.edges) g.edges.dispose(); delete V.geomCache[k]; }
     }
     S.scene = Object.assign({}, sc, { solids: S.solids });
+    for (const p of S.scene.placements) { if (p.ownColor === undefined) p.ownColor = p.color; p.color = dispColor(p); }
     rebuild();
+    if (J.data && J.data.length) renderTracks();
+    buildFields();
     renderPanelStatic(); renderList(); showSelected(); renderStatus(); updatePendingUI(); updateIso();
     if (S.tab === "cad") renderCad();
     if (S.tab === "code") renderCode();
@@ -136,8 +140,8 @@
   }
 
   // ---- visibility (view only): groups, hidden set, isolation
-  const GROUPS = { solids: "solids", detectors: "detectors", beams: "beams" };
-  const shown = { solids: true, detectors: true, beams: true };
+  const GROUPS = { solids: "solids", detectors: "detectors", beams: "beams", fields: "fields" };
+  const shown = { solids: true, detectors: true, beams: true, fields: true };
   let edgesOn = true, xray = false, xrayOpacity = 0.25;
   const isVisible = p => {
     const excluded = !effective(p, "enabled");
@@ -157,9 +161,76 @@
       }
     }
     V.built.extras.beams.visible = shown.beams && !S.isolated;
+    if (F.group) F.group.visible = shown.fields && !S.isolated;
     sectionSync();
   }
   $("edges").addEventListener("click", () => { edgesOn = !edgesOn; $("edges").setAttribute("aria-pressed", edgesOn); applyVisibility(); });
+  // colour by material (display only): the server sends each part's material colour along with its own colour
+  S.byMaterial = store("accelotl-bymaterial") === "1";
+  $("byMaterial").setAttribute("aria-pressed", S.byMaterial);
+  $("byMaterial").addEventListener("click", () => {
+    S.byMaterial = !S.byMaterial; store("accelotl-bymaterial", S.byMaterial ? "1" : "0"); $("byMaterial").setAttribute("aria-pressed", S.byMaterial);
+    recolor();
+  });
+  // ---- colours: a pending change, else the part's own (its color=, the CAD file's, else its material's), or all
+  // by material (view only)
+  const toHex = c => "#" + c.slice(0, 3).map(x => Math.round(255 * Math.min(1, Math.max(0, x))).toString(16).padStart(2, "0")).join("");
+  function parseColor(v) {               // "#rrggbb[aa]" or "r,g,b[,a]" -> [r, g, b, a], or null
+    v = String(v).trim().replace(/^"|"$/g, "");
+    const m = v.match(/^#?([0-9a-f]{6})([0-9a-f]{2})?$/i);
+    if (m) return [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16) / 255).concat(m[2] ? parseInt(m[2], 16) / 255 : 1);
+    const n = v.split(",").map(Number);
+    return (n.length === 3 || n.length === 4) && n.every(x => isFinite(x) && x >= 0 && x <= 1) ? (n.length === 3 ? n.concat(1) : n) : null;
+  }
+  function dispColor(p) {
+    if (S.byMaterial && p.material_color) return p.material_color;
+    const v = pendingValue(p.id, "color");
+    if (v === null) return p.default_color || p.ownColor || p.color;
+    if (v !== undefined) return parseColor(v) || p.ownColor || p.color;
+    return p.ownColor || p.color;
+  }
+  function recolor() {
+    if (!S.scene) return;
+    for (const p of S.scene.placements) p.color = dispColor(p);
+    if (V.built) for (const it of V.built.items) {
+      if (!it.mesh || it.marker || !it.mesh.material || !it.mesh.material.color) continue;
+      const c = it.p.color; it.mesh.material.color.setRGB(c[0], c[1], c[2]);
+      if (it.section) it.section.cap.material.color.setRGB(0.82 * c[0], 0.82 * c[1], 0.82 * c[2]);
+    }
+    applyVisibility(); paintAll(); renderList();
+  }
+  // a colour (#rrggbb, keeping each part's opacity) or null (back to the default) for parts: pending edits of color=
+  function setColor(ps, hex) {
+    queueOps(ps.map(p => {
+      if (hex === null) return p.color_set || pendingValue(p.id, "color") !== undefined ? { op: "unset", target: p.id, key: "color" } : null;
+      const a = dispColor(p)[3], v = a < 0.999 ? hex + Math.round(255 * a).toString(16).padStart(2, "0") : hex;
+      return { op: "set", target: p.id, key: "color", value: v };
+    }).filter(Boolean));
+  }
+  // the colour popup: Qt's QColorDialog basic colours (the colour dialog of Geant4's Qt GUI), a spectrum, a hex field
+  const CP = { onPick: null };
+  for (let gg = 0; gg < 4; gg++) for (let r = 0; r < 4; r++) for (let b = 0; b < 3; b++) {
+    const hex = "#" + [Math.floor(r * 255 / 3), Math.floor(gg * 255 / 3), Math.floor(b * 255 / 2)].map(x => x.toString(16).padStart(2, "0")).join("");
+    const bt = document.createElement("button"); bt.type = "button"; bt.style.background = hex; bt.title = hex; bt.dataset.hex = hex;
+    bt.addEventListener("click", () => pickColor(hex)); $("cpGrid").appendChild(bt);
+  }
+  function openColorPop(x, y, title, current, defLabel, onPick) {
+    CP.onPick = onPick;
+    $("cpTitle").textContent = title; $("cpHex").value = current || "";
+    $("cpNative").value = /^#[0-9a-f]{6}$/i.test(current || "") ? current : "#888888";
+    $("cpDefault").textContent = defLabel || "default";
+    for (const b of $("cpGrid").children) b.classList.toggle("cur", b.dataset.hex === (current || "").toLowerCase());
+    const pop = $("colorPop"); pop.hidden = false;
+    pop.style.left = Math.max(4, Math.min(x, window.innerWidth - pop.offsetWidth - 6)) + "px";
+    pop.style.top = Math.max(4, Math.min(y, window.innerHeight - pop.offsetHeight - 6)) + "px";
+  }
+  function pickColor(hex) { const f = CP.onPick; $("colorPop").hidden = true; if (f) f(hex); }
+  const hexOk = v => { const m = String(v).trim().match(/^#?([0-9a-f]{6})$/i); return m ? "#" + m[1].toLowerCase() : null; };
+  $("cpNative").addEventListener("input", () => { $("cpHex").value = $("cpNative").value; });
+  $("cpNative").addEventListener("change", () => pickColor($("cpNative").value.toLowerCase()));
+  $("cpApply").addEventListener("click", () => { const h = hexOk($("cpHex").value); if (h) pickColor(h); else toast("a colour is a hex code #rrggbb", true); });
+  $("cpHex").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("cpApply").click(); } });
+  $("cpDefault").addEventListener("click", () => pickColor(null));
   $("xray").addEventListener("click", () => { xray = !xray; $("xray").setAttribute("aria-pressed", xray); applyVisibility(); });
   $("xrayOpacity").addEventListener("input", () => { xrayOpacity = +$("xrayOpacity").value / 100; $("vXray").textContent = xrayOpacity.toFixed(2); applyVisibility(); });
   $("vXray").textContent = xrayOpacity.toFixed(2);
@@ -222,6 +293,18 @@
     flyTo(c.clone().addScaledVector(dir, fitDistance(r, r)), c);
   }
   $("home").addEventListener("click", () => home(false));
+  // the panel's width: drag its edge like VS Code's side bar; double-click: the default width; kept per browser
+  {
+    const panel = $("simPanel"), sp = $("splitter"), DEFAULT = 370;
+    const setW = w => { panel.style.width = Math.round(Math.max(240, Math.min(w, window.innerWidth * 0.7))) + "px"; if (V.resize) V.resize(); };
+    const saved = +store("accelotl-panel-width"); if (saved) setW(saved);
+    let drag = null;
+    sp.addEventListener("pointerdown", e => { e.preventDefault(); drag = { x: e.clientX, w: panel.getBoundingClientRect().width }; sp.classList.add("drag"); document.body.classList.add("resizing"); sp.setPointerCapture && sp.setPointerCapture(e.pointerId); });
+    sp.addEventListener("pointermove", e => { if (drag) setW(drag.w + e.clientX - drag.x); });
+    const end = () => { if (!drag) return; drag = null; sp.classList.remove("drag"); document.body.classList.remove("resizing"); store("accelotl-panel-width", String(panel.getBoundingClientRect().width)); };
+    sp.addEventListener("pointerup", end); sp.addEventListener("pointercancel", end);
+    sp.addEventListener("dblclick", () => { setW(DEFAULT); store("accelotl-panel-width", String(DEFAULT)); });
+  }
   $("toggle").addEventListener("click", () => { const c = $("tab-sim").classList.toggle("collapsed"); $("toggle").textContent = c ? "▶ panel" : "◀ panel"; V.resize(); });
 
   // ============================================================ selection (explorer-like)
@@ -356,7 +439,7 @@
     sectionItems = V.built.items.filter(it => !it.marker && it.mesh && it.mesh.geometry && it.edges);
     const box = G4BL.bounds(THREE, sectionItems);
     const size = box.isEmpty() ? 4000 : 4 * box.getSize(new THREE.Vector3()).length();
-    const capGeom = new THREE.PlaneGeometry(size, size);
+    const capGeom = new THREE.PlaneGeometry(1, 1);          // scaled per part (see sectionCull)
     const base = { depthWrite: false, depthTest: false, colorWrite: false, stencilWrite: true, stencilFunc: THREE.AlwaysStencilFunc, clippingPlanes: V.clipPlanes };
     sectionItems.forEach((it, i) => {
       it.mesh.material.clippingPlanes = V.clipPlanes; it.edges.material.clippingPlanes = V.clipPlanes;
@@ -368,13 +451,39 @@
       const cap = new THREE.Mesh(capGeom, new THREE.MeshLambertMaterial({ color: it.mesh.material.color.clone().multiplyScalar(0.82), side: THREE.DoubleSide,
         stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc, stencilFail: rep0, stencilZFail: rep0, stencilZPass: rep0 }));
       cap.renderOrder = 11 + 2 * i; cap.onAfterRender = r => r.clearStencil(); V.capGroup.add(cap);
-      it.section = { back, front, cap };
+      it.section = { back, front, cap, box: new THREE.Box3(), sphere: new THREE.Sphere() };
     });
+    V.capSize = size;
     updateSection();
+  }
+  // Only the parts the plane actually cuts get the stencil passes and a cap, and each cap covers just its part
+  // (a model-sized cap per part would fill the screen once per part: unusable with ~10^3 parts).
+  const _c = new THREE.Vector3(), _q = new THREE.Vector3();
+  function sectionCull() {
+    if (!V.built) return;
+    if (section.active) { V.built.group.updateMatrixWorld(true); V.capGroup.updateMatrixWorld(true); }
+    for (const it of sectionItems) {
+      const sec = it.section;
+      let on = section.active && it.mesh.visible;
+      if (on) {
+        const g = it.mesh.geometry;
+        if (!g.boundingBox) g.computeBoundingBox();
+        sec.box.copy(g.boundingBox).applyMatrix4(it.mesh.matrixWorld);
+        on = section.plane.intersectsBox(sec.box);
+        if (on) {
+          sec.box.getBoundingSphere(sec.sphere);
+          section.plane.projectPoint(sec.sphere.center, _q);
+          V.capGroup.worldToLocal(_c.copy(_q));
+          const d = Math.min(2.05 * sec.sphere.radius, V.capSize || 1e9);
+          sec.cap.position.set(_c.x, _c.y, 0); sec.cap.scale.set(d, d, 1);
+        }
+      }
+      sec.back.visible = sec.front.visible = sec.cap.visible = on;
+    }
   }
   function sectionSync() {
     V.capGroup.visible = section.active;
-    for (const it of sectionItems) { const on = section.active && it.mesh.visible; it.section.back.visible = it.section.front.visible = it.section.cap.visible = on; }
+    sectionCull();
   }
   const AXES = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
   function nearestAxis(d) { let best = AXES[0], dot = 0; for (const a of AXES) if (Math.abs(a.dot(d)) > Math.abs(dot)) { best = a; dot = a.dot(d); } return best.clone().multiplyScalar(Math.sign(dot) || 1); }
@@ -388,6 +497,7 @@
     V.capGroup.position.copy(section.pivot); V.capGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), section.n);
     V.sgizmo.position.copy(section.pivot); V.sgizmo.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(section.u, section.v, section.n));
     V.sgizmo.visible = section.active && section.handles;
+    sectionCull();
   }
   function openSection(point) { const view = V.controls.target.clone().sub(V.camera.position).normalize(); setNormal(nearestAxis(view)); section.pivot.copy(point); section.active = true; section.handles = true; updateSection(); applyVisibility(); }
   function closeSection() { section.active = false; section.drag = null; updateSection(); applyVisibility(); }
@@ -419,7 +529,10 @@
     const rotU = new THREE.Group(); rotU.quaternion.copy(basis([0, 1, 0], [0, 0, 1], [1, 0, 0])); g.add(rotU); add(rotU, "rotU", "#d9534f", arc());
     const rotV = new THREE.Group(); rotV.quaternion.copy(basis([1, 0, 0], [0, 0, -1], [0, 1, 0])); g.add(rotV); add(rotV, "rotV", "#3c9a5f", arc());
   }
-  function sectionFrame() { if (V.sgizmo.visible) V.sgizmo.scale.setScalar(Math.max(1e-3, V.camera.position.distanceTo(section.pivot) * 0.16)); }
+  function sectionFrame() {
+    if (V.sgizmo.visible) V.sgizmo.scale.setScalar(Math.max(1e-3, V.camera.position.distanceTo(section.pivot) * 0.16));
+    if (V.sectionStale) { V.sectionStale = false; if (section.active) sectionCull(); }
+  }
   function bindSectionEvents(canvas) {
     const gRay = new THREE.Raycaster(), gPtr = new THREE.Vector2();
     const setRay = e => { const r = canvas.getBoundingClientRect(); gPtr.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1); gRay.setFromCamera(gPtr, V.camera); };
@@ -460,37 +573,48 @@
       if (moved > 4 || e.target !== canvas) return;
       const hit = pick(e), real = realItem(hit ? hit.object.userData.item : null);
       V.menuPoint = hit ? hit.point.clone() : V.controls.target.clone();
-      V.menuItem = real;
-      if (real && !S.sel.has(real.p.id)) selectOnly(real.p.id, true);
-      for (const id of ["ctxMove", "ctxRotate", "ctxMaterial", "ctxEnable", "ctxIsolate", "ctxHide", "ctxSep0"]) $(id).hidden = !real;
-      const many = S.sel.size > 1 ? ` (${S.sel.size} parts)` : "";
-      if (real) {
-        $("ctxEnable").textContent = (effective(real.p, "enabled") ? "exclude from the simulation" : "include in the simulation") + many;
-        $("ctxMaterial").textContent = "material…" + many; $("ctxMove").textContent = "move (G)" + many; $("ctxRotate").textContent = "rotate (R)" + many;
-        $("ctxHide").textContent = "hide" + many; $("ctxIsolate").textContent = (S.isolated && S.isolated.has(real.p.id) && S.isolated.size === 1 ? "show everything again" : "isolate") + many;
-      }
-      for (const id of ["ctxFlip", "ctxSnap", "ctxClose"]) $(id).hidden = !section.active;
-      $("ctxEdit").hidden = !(section.active && !section.handles);
-      $("ctxSection").textContent = section.active ? "move section here" : "section view here";
-      const ctx = $("ctx"), r = canvas.parentElement.getBoundingClientRect();
-      ctx.hidden = false;
-      ctx.style.left = Math.min(e.clientX - r.left, r.width - ctx.offsetWidth - 6) + "px";
-      ctx.style.top = Math.min(e.clientY - r.top, r.height - ctx.offsetHeight - 6) + "px";
-      V.menuXY = [e.clientX, e.clientY];
+      openMenu(e.clientX, e.clientY, real, true);
     });
   }
-  function hideMenu(e) { const ctx = $("ctx"); if (!ctx.hidden && (!e || !ctx.contains(e.target))) ctx.hidden = true; }
-  window.addEventListener("pointerdown", e => { hideMenu(e); const pk = $("picker"); if (!pk.hidden && !pk.contains(e.target) && e.target !== $("selMaterial")) closePicker(); });
-  const closeCtx = () => { $("ctx").hidden = true; };
+  // the right-click menu: a part's properties (material, colour, placement, …) and the actions, or on empty space
+  // only the section view; from the 3D view or the parts list
+  function openMenu(x, y, item, inView) {
+    V.menuItem = item; V.menuInView = !!inView;
+    if (item && !S.sel.has(item.p.id)) selectOnly(item.p.id, true);
+    if (!inView && item) V.menuPoint = new THREE.Box3().setFromObject(item.mesh).getCenter(new THREE.Vector3());
+    S.cardOpen = !!item;
+    showSelected();
+    for (const id of ["ctxIsolate", "ctxHide", "ctxSep0", "ctxSepSel"]) $(id).hidden = !item;
+    const many = S.sel.size > 1 ? ` (${S.sel.size} parts)` : "";
+    if (item) {
+      $("ctxHide").textContent = "hide" + many;
+      $("ctxIsolate").textContent = (S.isolated && S.isolated.has(item.p.id) && S.isolated.size === 1 ? "show everything again" : "isolate") + many;
+    }
+    for (const id of ["ctxFlip", "ctxSnap", "ctxClose"]) $(id).hidden = !section.active;
+    $("ctxEdit").hidden = !(section.active && !section.handles);
+    $("ctxSection").textContent = section.active ? "move section here" : "section view here";
+    const ctx = $("ctx");
+    ctx.hidden = false;
+    ctx.style.left = Math.max(4, Math.min(x, window.innerWidth - ctx.offsetWidth - 6)) + "px";
+    ctx.style.top = Math.max(4, Math.min(y, window.innerHeight - ctx.offsetHeight - 6)) + "px";
+    V.menuXY = [x, y];
+  }
+  function hideMenu(e) {
+    const ctx = $("ctx");
+    if (ctx.hidden || (e && (ctx.contains(e.target) || $("colorPop").contains(e.target) || $("picker").contains(e.target)))) return;
+    closeCtx();
+  }
+  window.addEventListener("pointerdown", e => {
+    hideMenu(e);
+    const pk = $("picker"); if (!pk.hidden && !pk.contains(e.target) && e.target !== $("selMaterial")) closePicker();
+    const cp = $("colorPop"); if (!cp.hidden && !cp.contains(e.target) && !e.target.closest(".swatch")) cp.hidden = true;
+  });
+  function closeCtx() { $("ctx").hidden = true; S.cardOpen = false; $("selBox").hidden = true; $("colorPop").hidden = true; }
   $("ctxSection").addEventListener("click", () => { closeCtx(); if (section.active) { section.pivot.copy(V.menuPoint); section.handles = true; updateSection(); } else openSection(V.menuPoint); });
   $("ctxEdit").addEventListener("click", () => { closeCtx(); section.handles = true; updateSection(); });
   $("ctxFlip").addEventListener("click", () => { closeCtx(); section.n.negate(); section.v.negate(); updateSection(); });
   $("ctxSnap").addEventListener("click", () => { closeCtx(); setNormal(nearestAxis(section.n)); updateSection(); });
   $("ctxClose").addEventListener("click", () => { closeCtx(); closeSection(); });
-  $("ctxMove").addEventListener("click", () => { closeCtx(); startGizmo("translate"); });
-  $("ctxRotate").addEventListener("click", () => { closeCtx(); startGizmo("rotate"); });
-  $("ctxMaterial").addEventListener("click", () => { closeCtx(); openPicker(selItems().map(it => it.p), V.menuXY[0], V.menuXY[1]); });
-  $("ctxEnable").addEventListener("click", () => { closeCtx(); if (V.menuItem) setEnabled(selItems().map(it => it.p), !effective(V.menuItem.p, "enabled")); });
   $("ctxHide").addEventListener("click", () => { closeCtx(); setHidden([...S.sel], true); });
   $("ctxIsolate").addEventListener("click", () => { closeCtx(); if (S.sel.size > 1) isolate([...S.sel]); else if (V.menuItem) toggleIsolate(V.menuItem.p.id); });
 
@@ -566,7 +690,8 @@
       S.pending.push(op);
     }
     S.proposal = null;
-    updatePendingUI(); renderList(); showSelected(); paintAll(); applyVisibility();
+    updatePendingUI(); recolor(); showSelected();
+    if (J.data && J.data.length) renderTracks();
   }
   const queueOp = op => queueOps([op]);
   function updatePendingUI() {
@@ -693,6 +818,7 @@
           later(() => { selectOnly(p.id); const it = V.items.get(p.id); if (it && isVisible(p)) flyToItems([it]); });
         });
         row.addEventListener("dblclick", e => { if (e.ctrlKey || e.shiftKey || e.metaKey) return; cancelLater(); setHidden([p.id], !S.hidden.has(p.id)); });
+        row.addEventListener("contextmenu", e => { e.preventDefault(); cancelLater(); const it = V.items.get(p.id); if (it) openMenu(e.clientX, e.clientY, it, false); });
         row.addEventListener("mouseenter", () => highlight(V.items.get(p.id) || null, true));
         row.addEventListener("mouseleave", () => highlight(null, true));
         list.appendChild(row); rows.set(p.id, row);
@@ -703,8 +829,12 @@
   }
   function showSelected() {
     const its = selItems(), box = $("selBox");
-    box.hidden = !its.length;
-    if (!its.length) return;
+    box.hidden = !its.length || !S.cardOpen;          // the part's properties live in its right-click menu
+    if (!its.length) { if (S.cardOpen) closeCtx(); return; }
+    const cs = its.map(x => toHex(dispColor(x.p))), same = cs.every(c => c === cs[0]);
+    $("selColorBtn").style.background = same ? cs[0] : `linear-gradient(135deg, ${cs[0]} 50%, ${cs[cs.length - 1]} 50%)`;
+    $("selHex").value = same ? cs[0] : ""; $("selHex").placeholder = same ? "#rrggbb" : "mixed";
+    $("selHex").classList.toggle("pending", its.some(x => pendingValue(x.p.id, "color") !== undefined));
     const many = its.length > 1, it = many ? (V.items.get(S.primary) || its[0]) : its[0], p = it.p;
     $("selMulti").hidden = !many;
     $("selPrim").hidden = many || !!p.cad; $("selCad").hidden = many || !p.cad;
@@ -779,9 +909,18 @@
     if (ops.length) queueOps(ops); else { S.proposal = null; updatePendingUI(); renderList(); showSelected(); paintAll(); }
   });
   $("selOpacity").addEventListener("input", () => { for (const it of selItems()) S.opacity.set(it.p.id, +$("selOpacity").value / 100); applyVisibility(); showSelected(); });
-  $("selClear").addEventListener("click", () => setSelection([], null));
-  $("moveBtn").addEventListener("click", () => startGizmo("translate"));
-  $("rotateBtn").addEventListener("click", () => startGizmo("rotate"));
+  $("selClear").addEventListener("click", () => { closeCtx(); setSelection([], null); });
+  $("selColorBtn").addEventListener("click", e => {
+    const its = selItems(); if (!its.length) return;
+    const r = $("selColorBtn").getBoundingClientRect();
+    openColorPop(r.left, r.bottom + 4, its.length > 1 ? `colour of ${its.length} parts` : `colour of ${shortName(its[0])}`, $("selHex").value,
+                 "default (CAD file / material)", hex => setColor(selItems().map(it => it.p), hex));
+    e.stopPropagation();
+  });
+  onEnter("selHex", v => { const h = hexOk(v); if (!h) { toast("a colour is a hex code #rrggbb", true); return; } setColor(selItems().map(it => it.p), h); });
+  $("selColorDef").addEventListener("click", () => setColor(selItems().map(it => it.p), null));
+  $("moveBtn").addEventListener("click", () => { closeCtx(); startGizmo("translate"); });
+  $("rotateBtn").addEventListener("click", () => { closeCtx(); startGizmo("rotate"); });
   $("selMaterial").addEventListener("click", e => { const its = selItems(); if (!its.length) return; const r = $("selMaterial").getBoundingClientRect(); openPicker(its.map(it => it.p), r.left, r.bottom + 4); e.stopPropagation(); });
 
   // ============================================================ material picker (one part or the selection)
@@ -845,6 +984,7 @@
     angle: { n: 3, hint: "angle: click three points (the angle is at the second)" },
     faces: { n: 2, hint: "face angle: click two faces (plane normals, cylinder/cone axes)" },
     size: { n: 1, hint: "dimensions: click a part" },
+    field: { n: 1, hint: "field: click a part (the field at that point, exactly as Geant4 evaluates it)" },
   };
   const SNAP_HINT = " · Shift: centre of a circle / axis of a cylinder · Alt: raw mesh point · Esc: stop";
   function setMeasureMode(m) {
@@ -852,7 +992,8 @@
     MZ.mode = m; MZ.pts = []; clearGroup(MZ.temp); MZ.hover = null;
     for (const b of document.querySelectorAll("#measureModes button")) b.setAttribute("aria-pressed", b.dataset.m === m);
     $("mhint").hidden = !m;
-    if (m) { stopGizmo(); $("mhint").textContent = MODES[m].hint + (m === "size" ? " · Esc: stop" : SNAP_HINT); $("info").hidden = true; }
+    if (m) { stopGizmo(); $("mhint").textContent = MODES[m].hint + (m === "size" || m === "field" ? " · Esc: stop" : SNAP_HINT); $("info").hidden = true; }
+    $("probebar").hidden = m !== "field";
     $("c").style.cursor = m ? "crosshair" : "";
   }
   for (const b of document.querySelectorAll("#measureModes button")) b.addEventListener("click", () => setMeasureMode(b.dataset.m));
@@ -911,6 +1052,7 @@
   async function measureClick(e, hit, it) {
     if (!it || MZ.busy) return;
     if (MZ.mode === "size") { await addDimensions(it); return; }
+    if (MZ.mode === "field") { await probeAt(hit.point.clone(), shortName(it)); return; }
     MZ.busy = true;
     try {
       const sp = await snapPoint(it, hit, e);
@@ -922,9 +1064,9 @@
       if (MZ.pts.length === MODES[MZ.mode].n) { finishMeasure(); MZ.pts = []; clearGroup(MZ.temp); MZ.hover = null; $("mhint").textContent = MODES[MZ.mode].hint + SNAP_HINT; }
     } finally { MZ.busy = false; }
   }
-  function addMeasure(kind, objs, summary, detail) {
+  function addMeasure(kind, objs, summary, detail, extra) {
     const g = new THREE.Group(); for (const o of objs) g.add(o); MZ.group.add(g);
-    MZ.list.push({ id: ++MZ.seq, kind, g, summary, detail });
+    MZ.list.push(Object.assign({ id: ++MZ.seq, kind, g, summary, detail }, extra || {}));
     renderMeasures();
   }
   function finishMeasure() {
@@ -932,7 +1074,8 @@
     if (MZ.mode === "distance") {
       const a = P[0].p, b = P[1].p, d = b.clone().sub(a), L = d.length();
       addMeasure("distance", [mLine(a, b), mDot(a), mDot(b), mTag(`${f4(L)} mm`, a.clone().add(b).multiplyScalar(0.5))],
-        `distance ${f4(L)} mm`, `Δx ${f4(d.x)} · Δy ${f4(d.y)} · Δz ${f4(d.z)} mm\nA ${fmtv(a)}  ${pl(P[0])}\nB ${fmtv(b)}  ${pl(P[1])}`);
+        `distance ${f4(L)} mm`, `Δx ${f4(d.x)} · Δy ${f4(d.y)} · Δz ${f4(d.z)} mm\nA ${fmtv(a)}  ${pl(P[0])}\nB ${fmtv(b)}  ${pl(P[1])}`,
+        { line: [a.toArray(), b.toArray()] });
     } else if (MZ.mode === "angle") {
       const [a, b, c] = P.map(q => q.p), u = a.clone().sub(b), v = c.clone().sub(b);
       const ang = THREE.MathUtils.radToDeg(u.angleTo(v));
@@ -976,9 +1119,17 @@
   function renderMeasures() {
     $("measureBox").hidden = !MZ.list.length;
     $("measureCount").textContent = MZ.list.length ? String(MZ.list.length) : "";
-    $("measureList").innerHTML = MZ.list.slice().reverse().map(m => `<div class="m"><b>${esc(m.summary)}</b>\n${esc(m.detail)}<button class="x" type="button" data-id="${m.id}" title="remove">×</button></div>`).join("");
+    const hasFields = S.scene && S.scene.fields && S.scene.fields.length;
+    $("measureList").innerHTML = MZ.list.slice().reverse().map(m => `<div class="m"><b>${esc(m.summary)}</b>\n${esc(m.detail)}`
+      + (m.chart || "")
+      + (m.line && hasFields ? `<div class="acts"><button class="btn sm" type="button" data-prof="${m.id}">field along this line</button>${m.csv ? `<button class="btn sm" type="button" data-csv="${m.id}">copy CSV</button>` : ""}</div>` : "")
+      + `<button class="x" type="button" data-id="${m.id}" title="remove">×</button></div>`).join("");
   }
   $("measureList").addEventListener("click", e => {
+    const pb = e.target.closest("button[data-prof]");
+    if (pb) { fieldProfile(MZ.list.find(m => m.id === +pb.dataset.prof)); return; }
+    const cb = e.target.closest("button[data-csv]");
+    if (cb) { const m = MZ.list.find(x => x.id === +cb.dataset.csv); navigator.clipboard.writeText(m.csv).then(() => toast("profile copied as CSV"), () => toast("the browser did not allow copying", true)); return; }
     const b = e.target.closest("button[data-id]"); if (!b) return;
     const k = MZ.list.findIndex(m => m.id === +b.dataset.id); if (k < 0) return;
     MZ.group.remove(MZ.list[k].g); disposeObj(MZ.list[k].g); MZ.list.splice(k, 1); renderMeasures();
@@ -989,18 +1140,114 @@
     try { await navigator.clipboard.writeText(txt); toast("measurements copied"); } catch (e) { toast("the browser did not allow copying", true); }
   });
 
+  // ============================================================ fields: outlines, list, probe, profiles
+  const F = { group: null };
+  function buildFields() {
+    if (!V.scene3) return;
+    if (!F.group) { F.group = new THREE.Group(); V.scene3.add(F.group); }
+    while (F.group.children.length) { const c = F.group.children[0]; F.group.remove(c); disposeObj(c); }
+    const fs = (S.scene && S.scene.fields) || [];
+    for (const f of fs) {
+      if (!f.bounds_local) continue;
+      const [x0, y0, z0, x1, y1, z1] = f.bounds_local, M = matrixOf(f.rotation, f.position);
+      const col = new THREE.Color(f.electric ? css("--warn") : css("--accent"));
+      const mat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.55 });
+      const P = (x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(M);
+      const segs = [];
+      if (f.radial) {
+        const r = x1, n = 64;
+        for (const z of [z0, z1]) for (let i = 0; i < n; i++) { const a = 2 * Math.PI * i / n, b = 2 * Math.PI * (i + 1) / n; segs.push(P(r * Math.cos(a), r * Math.sin(a), z), P(r * Math.cos(b), r * Math.sin(b), z)); }
+        for (let i = 0; i < 4; i++) { const a = Math.PI / 2 * i; segs.push(P(r * Math.cos(a), r * Math.sin(a), z0), P(r * Math.cos(a), r * Math.sin(a), z1)); }
+      } else {
+        const C = [P(x0, y0, z0), P(x1, y0, z0), P(x1, y1, z0), P(x0, y1, z0), P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1)];
+        for (const [i, j] of [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]) segs.push(C[i], C[j]);
+      }
+      const ls = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(segs), mat);
+      ls.userData.field = f.name; F.group.add(ls);
+      const lab = G4BL.label(THREE, f.name, 8, f.electric ? css("--warn") : css("--accent")); lab.position.copy(P(x0, y1, z1)); F.group.add(lab);
+    }
+    F.group.visible = shown.fields && !S.isolated;
+    $("fieldsBox").hidden = !fs.length;
+    $("fieldList").innerHTML = fs.map((f, i) => `<div class="it" data-i="${i}" title="${esc((f.info || []).join("\n"))}"><i style="background:${f.electric ? "var(--warn)" : "var(--accent)"}"></i><span class="nm">${esc(f.name)} · ${f.kind === "map" ? (f.electric ? "E" : "B") + (f.radial ? " map (r,z)" : " map") : "uniform"}${f.time ? " · pulsed" : ""}</span><span class="v" style="margin-left:auto">×${f.scale}</span></div>`).join("");
+  }
+  $("fieldList").addEventListener("click", e => {
+    const el = e.target.closest("[data-i]"); if (!el) return;
+    const f = S.scene.fields[+el.dataset.i];
+    if (!f.bounds_local) { toast(`${f.name}: ${(f.info || []).join(" · ")}`); return; }
+    const ls = F.group.children.find(c => c.userData.field === f.name); if (!ls) return;
+    ls.geometry.computeBoundingBox();
+    const box = ls.geometry.boundingBox, c = box.getCenter(new THREE.Vector3()), r = Math.max(5, box.getSize(new THREE.Vector3()).length() / 2);
+    const dir = V.camera.position.clone().sub(V.controls.target).normalize();
+    flyTo(c.clone().addScaledVector(dir, fitDistance(r, r)), c);
+  });
+  async function probe(points) {
+    const r = await api("/api/field", { text: S.text, points });
+    return r.values;
+  }
+  const fmtB = v => `(${v.map(x => x.toPrecision(6)).join(", ")})`;
+  async function probeAt(p, where) {
+    const t = +$("probeT").value || 0;
+    let v;
+    try { [v] = await probe([[p.x, p.y, p.z, t]]); } catch (e) { toast("field probe: " + e.message, true); return; }
+    const B = v.slice(0, 3), E = v.slice(3, 6), nB = Math.hypot(...B), nE = Math.hypot(...E);
+    addMeasure("field", [mDot(p), mTag(`${nB.toPrecision(5)} T`, p)], `field |B| ${nB.toPrecision(6)} T` + (nE ? ` · |E| ${nE.toPrecision(5)} kV/mm` : ""),
+      `B ${fmtB(B)} T\nE ${fmtB(E)} kV/mm\nat ${fmtv(p)} mm, t = ${t} ns${where ? "  (" + where + ")" : ""}`);
+  }
+  $("probeGo").addEventListener("click", () => {
+    const v = $("probeAt").value.split(",").map(Number);
+    if (v.length !== 3 || v.some(x => !isFinite(x))) { toast("give the point as x,y,z in mm", true); return; }
+    probeAt(new THREE.Vector3(...v), "typed");
+  });
+  $("probeAt").addEventListener("keydown", e => { if (e.key === "Enter") $("probeGo").click(); });
+  async function fieldProfile(m) {
+    const [a, b] = m.line.map(q => new THREE.Vector3(...q)), N = 201, t = +$("probeT").value || 0, L = a.distanceTo(b);
+    const pts = [];
+    for (let i = 0; i < N; i++) { const p = a.clone().lerp(b, i / (N - 1)); pts.push([p.x, p.y, p.z, t]); }
+    let vals;
+    try { vals = await probe(pts); } catch (e) { toast("field probe: " + e.message, true); return; }
+    const s = pts.map((_, i) => L * i / (N - 1));
+    const series = [["Bx", vals.map(v => v[0]), "#e8590c"], ["By", vals.map(v => v[1]), "#2b8a3e"], ["Bz", vals.map(v => v[2]), "#1c7ed6"], ["|B|", vals.map(v => Math.hypot(v[0], v[1], v[2])), css("--fg")]];
+    const hasE = vals.some(v => v[3] || v[4] || v[5]);
+    m.chart = svgChart(s, series, "T") + (hasE ? svgChart(s, [["Ex", vals.map(v => v[3]), "#e8590c"], ["Ey", vals.map(v => v[4]), "#2b8a3e"], ["Ez", vals.map(v => v[5]), "#1c7ed6"]], "kV/mm") : "");
+    m.csv = "s_mm,x_mm,y_mm,z_mm,t_ns,Bx_T,By_T,Bz_T,Ex_kV_mm,Ey_kV_mm,Ez_kV_mm\n" + pts.map((p, i) => [s[i], ...p, ...vals[i]].join(",")).join("\n");
+    renderMeasures();
+  }
+  function svgChart(xs, series, unit) {
+    const W = 320, H = 130, l = 44, r = 6, t = 8, bt = 20;
+    let lo = Infinity, hi = -Infinity;
+    for (const [, ys] of series) for (const y of ys) { lo = Math.min(lo, y); hi = Math.max(hi, y); }
+    if (hi - lo < 1e-15) { hi += 1e-12; lo -= 1e-12; }
+    const X = x => l + (W - l - r) * (x - xs[0]) / ((xs[xs.length - 1] - xs[0]) || 1), Y = y => t + (H - t - bt) * (hi - y) / (hi - lo);
+    const lines = series.map(([n, ys, c]) => `<polyline fill="none" stroke="${c}" stroke-width="1.3" points="${ys.map((y, i) => `${X(xs[i]).toFixed(1)},${Y(y).toFixed(1)}`).join(" ")}"/>`).join("");
+    const zero = lo < 0 && hi > 0 ? `<line x1="${l}" x2="${W - r}" y1="${Y(0)}" y2="${Y(0)}" stroke="currentColor" stroke-opacity=".2"/>` : "";
+    const legend = series.map(([n, , c], i) => `<text x="${l + 4 + i * 44}" y="${t + 9}" style="fill:${c}">${n}</text>`).join("");
+    return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="field profile">${zero}${lines}${legend}`
+      + `<text x="2" y="${t + 6}">${hi.toPrecision(4)}</text><text x="2" y="${H - bt}">${lo.toPrecision(4)}</text><text x="2" y="${H / 2}">${unit}</text>`
+      + `<text x="${l}" y="${H - 6}">0</text><text x="${W - r - 52}" y="${H - 6}">${xs[xs.length - 1].toFixed(2)} mm</text></svg>`;
+  }
+
   // ============================================================ Geant4 jobs (run / check geometry / build the runner)
-  const J = { timer: null, tracks: null, mark: null, overlaps: null };
-  const PDG_COLOR = { "-13": "#f08c00", "13": "#e8590c", "-11": "#1c7ed6", "11": "#15aabf", "22": "#fab005", "2212": "#c2255c", "2112": "#868e96" };
-  const NEUTRINO = new Set([12, -12, 14, -14, 16, -16]);
+  const J = { timer: null, tracks: null, mark: null, overlaps: null, data: [], hiddenKinds: new Set(), only: null, hl: null };
+  // Geant4's default trajectory colours (G4TrajectoryDrawByCharge); particles can be given their own (trajectories colors=)
+  const CHARGE_COLOR = { pos: "#2060ff", neg: "#ff2a2a", neu: "#1fbf3f" };
+  // charge from the PDG code for track files without a charge column (older runs)
+  const PDG_CHARGE = { 11: -1, 13: -1, 15: -1, 211: 1, 321: 1, 2212: 1, 3222: 1, 3112: -1, 3312: -1, 3334: -1, 411: 1, 431: 1, 24: 1 };
+  const chargeOf = tr => tr.charge != null ? tr.charge : Math.abs(tr.pdg) >= 1000000000 ? 1 : (PDG_CHARGE[Math.abs(tr.pdg)] || 0) * Math.sign(tr.pdg);
   function initRunPanel(job) {
     const r = S.scene.run || {};
     $("runEvents").value = r.events != null ? r.events : 1000;
     $("runThreads").value = r.threads != null ? r.threads : 1;
     J.tracks = new THREE.Group(); V.scene3.add(J.tracks);
+    if (!J.trkBtn) {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = "tracks"; b.hidden = true; b.title = "show or hide the trajectories of the last run";
+      b.setAttribute("aria-pressed", "true");
+      b.addEventListener("click", () => { $("showTracks").checked = !$("showTracks").checked; $("showTracks").dispatchEvent(new Event("change")); });
+      $("groups").appendChild(b); J.trkBtn = b;
+    }
     J.markGroup = new THREE.Group(); V.scene3.add(J.markGroup);
     showJob(job || { state: "idle", accrun: S.config.accrun });
     if (job && ["done", "failed", "stopped"].includes(job.state)) finishJob(job);
+    else if (job && job.previous) api("/api/job?tracks=1").then(r => drawTracks(r.tracks || [])).catch(() => {});   // the last run on disk
   }
   async function startJob(kind) {
     if (kind !== "build") {
@@ -1055,7 +1302,7 @@
     }
     J.overlaps = st.overlaps;
     renderOverlaps();
-    if (st.kind === "run" && st.state === "done") {
+    if (st.kind === "run" && st.state === "done" || st.kind === "check" && !J.data.length) {
       try { const r = await api("/api/job?tracks=1"); drawTracks(r.tracks || []); } catch (e) { /* no tracks */ }
     }
   }
@@ -1079,23 +1326,102 @@
     while (J.markGroup.children.length) { const c = J.markGroup.children[0]; J.markGroup.remove(c); disposeObj(c); }
     const p = new THREE.Vector3(...o.where), d = mDot(p); d.userData.px = 7; J.markGroup.add(d, mTag(`${o.depth_mm.toFixed(4)} mm`, p));
   });
+  // the trajectories of the last run (decoded once; redrawn when an option changes)
+  const PDG_NAMES = { "-13": "mu+", "13": "mu-", "-11": "e+", "11": "e-", "22": "gamma", "2212": "proton", "2112": "neutron", "211": "pi+",
+                      "-211": "pi-", "111": "pi0", "12": "nu_e", "-12": "anti_nu_e", "14": "nu_mu", "-14": "anti_nu_mu", "16": "nu_tau", "-16": "anti_nu_tau" };
+  const PRETTY = { "mu+": "μ⁺", "mu-": "μ⁻", "e+": "e⁺", "e-": "e⁻", gamma: "γ", proton: "p", neutron: "n", "pi+": "π⁺", "pi-": "π⁻", pi0: "π⁰",
+                   nu_e: "νe", anti_nu_e: "ν̄e", nu_mu: "νμ", anti_nu_mu: "ν̄μ", nu_tau: "ντ", anti_nu_tau: "ν̄τ", alpha: "α", deuteron: "d" };
   function drawTracks(tracks) {
-    while (J.tracks.children.length) { const c = J.tracks.children[0]; J.tracks.remove(c); disposeObj(c); }
-    let n = 0;
+    for (const d of J.data) d.geometry.dispose();
+    J.data = [];
     for (const tr of tracks) {
-      if (NEUTRINO.has(tr.pdg) || tr.n < 2) continue;
+      if (tr.n < 2) continue;
       const bin = atob(tr.xyz), u = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
       const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(u.buffer), 3));
-      const col = PDG_COLOR[String(tr.pdg)] || "#adb5bd";
-      const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: new THREE.Color(col), transparent: true, opacity: tr.pdg === 22 ? 0.35 : 0.9 }));
-      line.renderOrder = 5; J.tracks.add(line); n++;
+      const q = chargeOf(tr);
+      J.data.push({ event: tr.event, input: tr.input_event, track: tr.track, pdg: tr.pdg, name: tr.name || PDG_NAMES[String(tr.pdg)] || `pdg ${tr.pdg}`,
+                    q, cat: q > 0 ? "pos" : q < 0 ? "neg" : "neu", geometry: g });
+    }
+    const evs = [...new Set(J.data.map(d => d.event))].sort((a, b) => a - b), sel = $("trkEvent"), was = sel.value;
+    sel.innerHTML = `<option value="all">all ${evs.length}</option>` + evs.map(e => {
+      const d = J.data.find(x => x.event === e);
+      return `<option value="${e}">${e}${d && d.input !== e ? ` (EventID ${d.input})` : ""}</option>`;
+    }).join("");
+    sel.value = evs.map(String).includes(was) ? was : "all";
+    $("trkBox").hidden = J.data.length === 0;
+    if (J.trkBtn) J.trkBtn.hidden = J.data.length === 0;
+    renderTracks();
+  }
+  // the colours chosen for particles: a pending change, else the file's `trajectories colors=`; others by charge
+  const parseTrajColors = text => {
+    const out = {};
+    for (const it of String(text || "").split(",")) { const i = it.lastIndexOf(":"); if (i > 0) out[it.slice(0, i).trim()] = "#" + it.slice(i + 1).trim().replace(/^#/, "").toLowerCase(); }
+    return out;
+  };
+  function trackColors() {
+    const op = [...S.pending].reverse().find(o => o.op === "trajectories");
+    if (op) return parseTrajColors(op.value);
+    const c = ((S.scene && S.scene.trajectories) || {}).colors || {}, out = {};
+    for (const k in c) out[k] = toHex(c[k]);
+    return out;
+  }
+  function setTrackColor(name, hex) {
+    const c = trackColors();
+    if (hex) c[name] = hex; else delete c[name];
+    queueOp({ op: "trajectories", value: Object.keys(c).sort().map(k => `${k}:${c[k]}`).join(","), label: `track colour of ${name}: ${hex || "Geant4's default (by charge)"}` });
+  }
+  const trackShown = name => J.only ? J.only === name : !J.hiddenKinds.has(name);
+  function renderTracks() {
+    while (J.tracks.children.length) { const c = J.tracks.children[0]; J.tracks.remove(c); if (c.material) c.material.dispose(); }   // geometries are kept in J.data
+    const ev = $("trkEvent").value, cols = trackColors(), kinds = new Map();
+    let n = 0;
+    for (const d of J.data) {
+      const k = kinds.get(d.name) || { n: 0, cat: d.cat }; k.n++; kinds.set(d.name, k);
+      if ((ev !== "all" && String(d.event) !== ev) || !trackShown(d.name)) continue;
+      const hl = J.hl === d.name;
+      const mat = new THREE.LineBasicMaterial({ color: new THREE.Color(cols[d.name] || CHARGE_COLOR[d.cat]), depthTest: false, depthWrite: false, transparent: true,
+                                               opacity: J.hl && !hl ? 0.2 : d.cat === "neu" ? 0.55 : 0.95 });
+      const line = new THREE.Line(d.geometry, mat); line.renderOrder = hl ? 1001 : 1000; J.tracks.add(line); n++;   // in front of the geometry
     }
     J.tracks.visible = $("showTracks").checked;
-    $("trkRow").hidden = n === 0;
-    $("trkCount").textContent = `${n} tracks of ${new Set(tracks.map(t => t.event)).size} events; μ⁺ orange, e⁺ blue, e⁻ cyan, γ yellow`;
+    if (J.trkBtn) J.trkBtn.setAttribute("aria-pressed", $("showTracks").checked);
+    $("trkCount").textContent = `${n} of ${J.data.length} trajectories`;
+    renderTrackList(kinds, cols);
   }
-  $("showTracks").addEventListener("change", () => { J.tracks.visible = $("showTracks").checked; });
+  // one row per particle, like the parts: eye (hide), click (highlight), Ctrl+click (only this), double-click (hide),
+  // right-click (colour)
+  function renderTrackList(kinds, cols) {
+    const list = $("trkList"), top = list.scrollTop; list.innerHTML = "";
+    for (const [name, k] of [...kinds].sort((a, b) => b[1].n - a[1].n)) {
+      const shown = trackShown(name), col = cols[name] || CHARGE_COLOR[k.cat];
+      const row = document.createElement("div"); row.className = "it" + (shown ? "" : " off") + (J.hl === name ? " hl" : ""); row.dataset.name = name;
+      row.title = `${name}: ${k.n} trajectories · right-click: colour`;
+      const eye = document.createElement("button"); eye.type = "button"; eye.className = "eye" + (shown ? "" : " off"); eye.innerHTML = shown ? EYE : EYE_OFF;
+      eye.title = shown ? "click to hide" : "hidden: click to show";
+      eye.addEventListener("click", e => { e.stopPropagation(); if (J.only) { J.hiddenKinds = new Set([...kinds.keys()].filter(x => x !== J.only)); J.only = null; }
+                                           if (J.hiddenKinds.has(name)) J.hiddenKinds.delete(name); else J.hiddenKinds.add(name); renderTracks(); });
+      const sw = document.createElement("i"); sw.style.background = col;
+      const nm = document.createElement("span"); nm.className = "nm"; nm.textContent = PRETTY[name] ? `${PRETTY[name]}  ${name}` : name;
+      const cnt = document.createElement("span"); cnt.className = "badges"; cnt.textContent = String(k.n);
+      row.append(eye, sw, nm, cnt);
+      row.addEventListener("click", e => {
+        if (e.ctrlKey || e.metaKey) { J.only = J.only === name ? null : name; J.hl = null; }
+        else J.hl = J.hl === name ? null : name;
+        renderTracks();
+      });
+      row.addEventListener("dblclick", e => { if (e.ctrlKey || e.metaKey) return; J.hl = null; J.only = null; J.hiddenKinds.add(name); renderTracks(); });
+      row.addEventListener("contextmenu", e => {
+        e.preventDefault();
+        openColorPop(e.clientX, e.clientY, `colour of the ${PRETTY[name] || name} tracks (${name})`, col, "Geant4's default (by charge)", hex => setTrackColor(name, hex));
+      });
+      list.appendChild(row);
+    }
+    list.scrollTop = top;
+  }
+  $("trkEvent").addEventListener("change", renderTracks);
+  $("trkShowAll").addEventListener("click", () => { J.hiddenKinds.clear(); J.only = null; J.hl = null; renderTracks(); });
+  $("showTracks").addEventListener("change", () => { J.tracks.visible = $("showTracks").checked; if (J.trkBtn) J.trkBtn.setAttribute("aria-pressed", $("showTracks").checked); });
   $("runBtn").addEventListener("click", () => startJob("run"));
   $("checkBtn").addEventListener("click", () => startJob("check"));
   $("buildBtn").addEventListener("click", () => startJob("build"));
@@ -1294,7 +1620,9 @@
   window.addEventListener("keydown", e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); return; }
     if (e.key === "Escape") {
+      if (!$("colorPop").hidden) { $("colorPop").hidden = true; return; }
       if (!$("picker").hidden) { closePicker(); return; }
+      if (!$("ctx").hidden) { closeCtx(); return; }
       if (!$("reviewModal").hidden) { $("reviewModal").hidden = true; S.review = null; return; }
       if (!$("ctx").hidden) { $("ctx").hidden = true; return; }
       if (V.tc && V.tc.object) { stopGizmo(); return; }
@@ -1321,7 +1649,7 @@
   $("themeBtn").addEventListener("click", () => { const cur = document.documentElement.getAttribute("data-theme") || "auto"; setTheme(THEMES[(THEMES.indexOf(cur) + 1) % 3]); });
   const savedTheme = store("accelotl-theme"); if (savedTheme && savedTheme !== "auto") document.documentElement.setAttribute("data-theme", savedTheme);
 
-  window.ACCELOTL_DEBUG = { S, V, MZ, J };      // for tests and the browser console
+  window.ACCELOTL_DEBUG = { S, V, MZ, J, F };      // for tests and the browser console
   async function start() {
     try {
       const st = await api("/api/state");

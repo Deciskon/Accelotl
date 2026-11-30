@@ -21,7 +21,7 @@ def shape_and_transform(model, pid, R, t):
         raise ValueError(f"no part '{pid}'")
     s = model.solids[p.solid]
     G = Transform(R, t)
-    if p.cad and s.get("_shape") is not None:
+    if p.cad and cad.solid_shape(s) is not None:
         L = Transform(p.cad["local_frame"]["rotation"], p.cad["local_frame"]["position"])
         return p, s["_shape"], G @ L.inverse()
     if "_mesh" in s or not cad.ocp_available():

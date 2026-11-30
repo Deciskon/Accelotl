@@ -1,8 +1,10 @@
 #include "Actions.hh"
 #include "Sensitive.hh"
+#include "Trigger.hh"
 
 #include "G4AnalysisManager.hh"
 #include "G4Event.hh"
+#include "G4EventManager.hh"
 #include "G4Exception.hh"
 #include "G4HCofThisEvent.hh"
 #include "G4ParticleGun.hh"
@@ -12,7 +14,9 @@
 #include "G4SystemOfUnits.hh"
 #include "G4Threading.hh"
 #include "G4Track.hh"
+#include "G4VProcess.hh"
 
+#include <atomic>
 #include <cmath>
 #include <sstream>
 
@@ -33,6 +37,14 @@ void PrimaryGenerator::setMomentum(const G4ParticleDefinition* def, const G4Thre
   fGun->SetParticleEnergy(std::sqrt(pp * pp + m * m) - m);
 }
 
+// beam polarization= (unit vector), used when the beam file has no spin columns, and by the gun
+G4ThreeVector PrimaryGenerator::polarization(const Json& b) {
+  if (!b.has("polarization")) return G4ThreeVector();
+  const auto s = b["polarization"].vec();
+  const G4ThreeVector v(s[0], s[1], s[2]);
+  return v.mag2() > 0 ? v.unit() : v;
+}
+
 void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
   const auto& b = fP["beam"];
   auto* table = G4ParticleTable::GetParticleTable();
@@ -50,7 +62,7 @@ void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
     fGun->SetParticlePosition(G4ThreeVector(q.x * mm, q.y * mm, q.z * mm));
     setMomentum(def, G4ThreeVector(q.px * MeV, q.py * MeV, q.pz * MeV));
     fGun->SetParticleTime(q.t * ns);
-    fGun->SetParticlePolarization(q.hasSpin ? G4ThreeVector(q.sx, q.sy, q.sz) : G4ThreeVector());
+    fGun->SetParticlePolarization(q.hasSpin ? G4ThreeVector(q.sx, q.sy, q.sz) : polarization(b));
     inputId = q.eventId;
   } else {
     G4ParticleDefinition* def = table->FindParticle(b["particle"].s());
@@ -62,6 +74,7 @@ void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
     if (b.has("momentum")) setMomentum(def, dir.unit() * b["momentum"].d() * MeV);
     else { fGun->SetParticleMomentumDirection(dir.unit()); fGun->SetParticleEnergy(b["energy"].d() * MeV); }
     fGun->SetParticleTime(0);
+    fGun->SetParticlePolarization(polarization(b));
   }
   const G4ThreeVector x = fGun->GetParticlePosition();
   if (std::abs(x.x()) >= fCfg.worldHalf[0] * mm || std::abs(x.y()) >= fCfg.worldHalf[1] * mm || std::abs(x.z()) >= fCfg.worldHalf[2] * mm) {
@@ -77,7 +90,7 @@ void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
 
 RunAction::RunAction(const RunConfig& cfg) : fCfg(cfg) {
   auto* am = G4AnalysisManager::Instance();
-  am->SetDefaultFileType("root");
+  am->SetDefaultFileType(fCfg.format);       // root or csv
   am->SetVerboseLevel(0);
   am->SetNtupleMerging(true);
   if (fCfg.virtualOut) {   // id 0
@@ -102,14 +115,30 @@ RunAction::RunAction(const RunConfig& cfg) : fCfg(cfg) {
     for (const char* c : {"mom_x", "mom_y", "mom_z"}) am->CreateNtupleFColumn(c);
     am->FinishNtuple();
   }
+  if (fCfg.triggerOut) {   // after the others; one row per armed trigger and event
+    am->CreateNtuple("TriggerOutput", "TriggerOutputS");
+    am->CreateNtupleIColumn("EventID");
+    am->CreateNtupleSColumn("Trigger");
+    am->CreateNtupleIColumn("Fired");
+    am->CreateNtupleIColumn("Vetoed");
+    am->CreateNtupleDColumn("StartTime,us");
+    am->CreateNtupleSColumn("StartPart");
+    am->CreateNtupleIColumn("StartTrackID");
+    am->CreateNtupleIColumn("StartParticleID");
+    am->CreateNtupleDColumn("VetoTime,us");
+    am->CreateNtupleSColumn("VetoPart");
+    am->CreateNtupleIColumn("VetoTrackID");
+    am->CreateNtupleIColumn("VetoParticleID");
+    am->FinishNtuple();
+  }
 }
 
 void RunAction::BeginOfRunAction(const G4Run*) {
-  if (fCfg.virtualOut || fCfg.edepOut) G4AnalysisManager::Instance()->OpenFile(fCfg.outDir + "/DetectorOutput.root");
+  if (fCfg.virtualOut || fCfg.edepOut || fCfg.triggerOut) G4AnalysisManager::Instance()->OpenFile(fCfg.outDir + "/DetectorOutput." + fCfg.format);
 }
 
 void RunAction::EndOfRunAction(const G4Run*) {
-  if (!(fCfg.virtualOut || fCfg.edepOut)) return;
+  if (!(fCfg.virtualOut || fCfg.edepOut || fCfg.triggerOut)) return;
   auto* am = G4AnalysisManager::Instance();
   am->Write();
   am->CloseFile();
@@ -129,7 +158,7 @@ void EventAction::Record(const G4Step* step) {
   auto it = fTracks.find(id);
   if (it == fTracks.end()) {
     if (fTracks.size() >= 200) return;                     // at most 200 tracks per event
-    it = fTracks.emplace(id, Track{t->GetDefinition()->GetPDGEncoding(), {}}).first;
+    it = fTracks.emplace(id, Track{t->GetDefinition()->GetPDGEncoding(), t->GetDefinition()->GetPDGCharge() / eplus, t->GetDefinition()->GetParticleName(), {}}).first;
     it->second.pts.push_back(step->GetPreStepPoint()->GetPosition());
   }
   if (it->second.pts.size() < 20000) it->second.pts.push_back(step->GetPostStepPoint()->GetPosition());
@@ -139,6 +168,30 @@ void EventAction::EndOfEventAction(const G4Event* event) {
   auto* am = G4AnalysisManager::Instance();
   const auto* info = static_cast<const EventInfo*>(event->GetUserInformation());
   const long eventId = info ? info->inputEventId : event->GetEventID();
+  if (triggers::count() > 0) {
+    triggers::endEvent();               // all tracks are done: decide what is still open
+    if (fCfg.triggerOut) {
+      const int tId = (fCfg.virtualOut ? 1 : 0) + (fCfg.edepOut ? 1 : 0);
+      const auto& st = triggers::state();
+      for (std::size_t i = 0; i < st.size(); ++i) {
+        const TriggerState& s = st[i];
+        if (!s.armed) continue;
+        am->FillNtupleIColumn(tId, 0, static_cast<G4int>(eventId));
+        am->FillNtupleSColumn(tId, 1, triggers::def(i).name);
+        am->FillNtupleIColumn(tId, 2, s.fired ? 1 : 0);
+        am->FillNtupleIColumn(tId, 3, s.vetoed ? 1 : 0);
+        am->FillNtupleDColumn(tId, 4, s.tStart / us);
+        am->FillNtupleSColumn(tId, 5, s.startPart);
+        am->FillNtupleIColumn(tId, 6, s.armTrack);
+        am->FillNtupleIColumn(tId, 7, s.armPdg);
+        am->FillNtupleDColumn(tId, 8, s.vetoed ? s.tVeto / us : -1.0);
+        am->FillNtupleSColumn(tId, 9, s.vetoPart);
+        am->FillNtupleIColumn(tId, 10, s.vetoTrack);
+        am->FillNtupleIColumn(tId, 11, s.vetoPdg);
+        am->AddNtupleRow(tId);
+      }
+    }
+  }
   auto* sdm = G4SDManager::GetSDMpointer();
   if (fVirtualHC == -2) fVirtualHC = fCfg.virtualOut ? sdm->GetCollectionID("Virtual/VirtualHits") : -1;
   if (fEdepHC == -2) fEdepHC = fCfg.edepOut ? sdm->GetCollectionID("Edep/EdepHits") : -1;
@@ -202,11 +255,53 @@ void EventAction::EndOfEventAction(const G4Event* event) {
       fTrackFile.open(fCfg.outDir + "/tracks/thread_" + std::to_string(tid < 0 ? 0 : tid) + ".txt", std::ios::app);
     }
     for (const auto& [id, tr] : fTracks) {
-      fTrackFile << "T " << event->GetEventID() << ' ' << eventId << ' ' << id << ' ' << tr.pdg << ' ' << tr.pts.size() << '\n';
+      fTrackFile << "T " << event->GetEventID() << ' ' << eventId << ' ' << id << ' ' << tr.pdg << ' ' << tr.pts.size() << ' ' << tr.charge << ' ' << tr.name << '\n';
       for (const auto& p : tr.pts) fTrackFile << p.x() / mm << ' ' << p.y() / mm << ' ' << p.z() / mm << '\n';
     }
     fTrackFile.flush();
   }
+}
+
+namespace {
+std::atomic<long> gStuckKilled{0};
+}
+
+long stuckTracksKilled() { return gStuckKilled.load(); }
+
+void SteppingAction::UserSteppingAction(const G4Step* step) {
+  if (fTriggers) triggers::step(step);
+  // A track that no longer moves would step forever: e.g. a ~0 eV electron in matter with a strong E field, which
+  // gains from the field what it loses by ionisation and drifts by picometres per step. After kMaxZeroSteps
+  // consecutive steps shorter than kZeroLength (in all, less than 10 um) it is killed and reported; normal tracks
+  // never come close to this.
+  G4Track* track = step->GetTrack();
+  if (step->GetStepLength() >= kZeroLength) {
+    fZeroSteps = 0;
+  } else {
+    if (track != fZeroTrack || track->GetTrackID() != fZeroTrackId) {
+      fZeroTrack = track;
+      fZeroTrackId = track->GetTrackID();
+      fZeroSteps = 0;
+    }
+    if (++fZeroSteps >= kMaxZeroSteps && track->GetTrackStatus() != fStopAndKill) {
+      track->SetTrackStatus(fStopAndKill);
+      fZeroSteps = 0;
+      const long n = ++gStuckKilled;
+      if (n <= 20) {
+        const auto* ev = G4EventManager::GetEventManager()->GetConstCurrentEvent();
+        const auto* proc = step->GetPostStepPoint()->GetProcessDefinedStep();
+        const G4ThreeVector x = track->GetPosition();
+        std::ostringstream m;
+        m << "accrun: WARNING killed a stuck track: event " << (ev ? ev->GetEventID() : -1) << ", track " << track->GetTrackID() << " ("
+          << track->GetDefinition()->GetParticleName() << ", Ekin " << track->GetKineticEnergy() / keV << " keV) in "
+          << track->GetVolume()->GetName() << " at (" << x.x() / mm << ", " << x.y() / mm << ", " << x.z() / mm << ") mm, t "
+          << track->GetGlobalTime() / ns << " ns, after " << kMaxZeroSteps << " steps shorter than " << kZeroLength * 1e6 << " nm (" << (proc ? proc->GetProcessName() : "?") << ")"
+          << (n == 20 ? "; further ones are only counted" : "");
+        G4cout << m.str() << G4endl;
+      }
+    }
+  }
+  fEv->Record(step);
 }
 
 // ------------------------------------------------------------------ wiring
@@ -218,7 +313,9 @@ void ActionInitialization::Build() const {
   SetUserAction(new RunAction(fCfg));
   auto* ev = new EventAction(fCfg);
   SetUserAction(ev);
-  SetUserAction(new SteppingAction(ev));
+  const bool trig = triggers::count() > 0;
+  SetUserAction(new SteppingAction(ev, trig));
+  if (trig) SetUserAction(new TriggerStacking());    // holds tracks back at decision times (Trigger.hh)
 }
 
 }  // namespace acc

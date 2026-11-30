@@ -39,7 +39,7 @@ def export(model, base_dir, stem, fmt_):
             if not p.enabled:
                 continue
             s = model.solids[p.solid]
-            if p.cad and s.get("_shape") is not None:
+            if p.cad and cad.solid_shape(s) is not None:
                 # the B-rep is in its CAD frame: undo the primitive frame used for exact parts
                 L = Transform(p.cad["local_frame"]["rotation"], p.cad["local_frame"]["position"])
                 items.append({"name": p.id, "shape": s["_shape"], "transform": p.transform @ L.inverse(), "color": p.color})

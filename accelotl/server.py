@@ -33,6 +33,8 @@ class App:
         self.models = {}           # text hash -> (model, scene) (small LRU)
         self.last_saved_model = None
         self.job = {"state": "idle"}   # the one Geant4 job (run / check / build) at a time
+        from .fields import Prober
+        self.prober = Prober()
         self.proc = None
 
     # ---- compile
@@ -111,7 +113,7 @@ def start_job(app, kind, req):
             points = int(req.get("overlaps") or (2000 if kind == "check" else 0))
             cmd = runner.command(pkg, events if kind == "run" else None, threads, points, req.get("overlap_tol"), None, None, kind == "check")
             job.update(total=events, out=out, cmd=cmd, points=points)
-            for f in ("overlaps.json", "metadata.json"):
+            for f in ("overlaps.json", "check.json" if kind == "check" else "metadata.json"):   # a check keeps the last run's record
                 try:
                     os.remove(os.path.join(out, f))
                 except OSError:
@@ -143,8 +145,16 @@ def job_status(app, with_tracks=False):
     out = {k: v for k, v in j.items() if k not in ("log", "cmd")}
     out["log"] = list(j.get("log", []))[-40:]
     out["accrun"] = bool(runner.accrun_path())
+    if j.get("state") == "idle" and app.last_saved_model is not None:
+        # nothing run since the server started: offer the last run on disk (its trajectories and record)
+        d = package.output_dir(app.last_saved_model, app.path)
+        if os.path.exists(os.path.join(d, "metadata.json")):
+            out.update(previous=True, out=d, metadata=runner.read_json(os.path.join(d, "metadata.json")))
+            if with_tracks:
+                out["tracks"] = runner.read_tracks(d)
     if j.get("state") in ("done", "failed", "stopped") and j.get("out"):
-        out["metadata"] = runner.read_json(os.path.join(j["out"], "metadata.json"))
+        # a geometry check records itself in check.json; the last run's metadata.json stays as it was
+        out["metadata"] = runner.read_json(os.path.join(j["out"], "check.json" if j.get("kind") == "check" else "metadata.json"))
         out["overlaps"] = runner.read_json(os.path.join(j["out"], "overlaps.json"))
         if with_tracks:
             out["tracks"] = runner.read_tracks(j["out"])
@@ -323,6 +333,19 @@ def make_handler(app):
                     except ValueError as e:
                         return self._err(400, str(e))
                     return self._send(200, job_status(app))
+                if u == "/api/field":         # {text, points: [[x, y, z, t?], ...]} -> B (T), E (kV/mm) as accrun computes them
+                    m, sc = app.compile(req["text"])
+                    if not m.fields:
+                        return self._send(200, {"values": [[0.0] * 6 for _ in req["points"]], "fields": 0})
+                    if not runner.accrun_path():
+                        return self._err(400, "the field probe needs the Geant4 runner: build it first")
+                    d, key = package.write_probe_package(m, app.path)
+                    pts = req["points"][:5000]
+                    try:
+                        vals = app.prober.probe(d, key, pts)
+                    except RuntimeError as e:
+                        return self._err(400, str(e))
+                    return self._send(200, {"values": vals, "fields": len(m.fields)})
                 if u == "/api/job-stop":
                     p = app.proc
                     if p and p.poll() is None:

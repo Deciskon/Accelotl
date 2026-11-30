@@ -24,18 +24,26 @@ One statement per line: `command [positional ...] [key=value ...]`.
 | `world material=G4_Galactic [size=x,y,z] [margin=50]` | the world volume (default `G4_Galactic`, sized from the geometry) |
 | `material NAME density=g/cm3 elements=C:9,H:10` | a material by atom counts |
 | `material NAME density=g/cm3 fractions=G4_Al:0.95,Si:0.05` | a material by mass fractions (NIST materials or elements; must sum to 1) |
-| `part NAME SHAPE ... material= [position=] [rotation=] [color=] [enabled=0] [sensitive=edep]` | a primitive solid placed in the world; `sensitive=edep` records energy deposits (`DetectorOutput`) |
+| `part NAME SHAPE ... material= [position=] [rotation=] [color=] [enabled=0] [sensitive=edep\|virtual]` | a primitive solid placed in the world; `sensitive=edep` records energy deposits (`DetectorOutput`), `sensitive=virtual` every crossing (`VirtualOutput`, as for a `virtualdetector`) |
 | `virtualdetector NAME SHAPE ...` | a virtual detector (material defaults to the world's); every crossing goes to `VirtualOutput` |
-| `import FILE [name=] [tol=0.01] [angtol=20] [mode=auto\|exact\|mesh] [material=] [color=] [position=] [rotation=] [units=mm] [sha=] [cad=URL]` | a STEP (`.step`/`.stp`) or STL file |
+| `import FILE [name=] [tol=0.01] [angtol=20] [mode=auto\|exact\|mesh] [material=] [color=] [position=] [rotation=] [units=mm] [sha=] [cad=URL]` | a STEP (`.step`/`.stp`) or STL file, or the geometry of a Geant4 application as GDML (`.gdml`, see "GDML import") |
 | `override PATTERN key=value ...` | settings for imported parts: `material color mode tol angtol offset rotate enabled sensitive` |
-| `fieldmap NAME file= [scale=] [position=] [rotation=]` | a field map (milestone 3: read by the runner) |
-| `beam file= [first=] [last=] [scale=1]` | primaries from a G4beamline BLTrackFile: `x y z Px Py Pz t PDGid EventID TrackID ParentID Weight [Sx Sy Sz]`, mm (or a `#cm`/`#m` unit line) and MeV/c; `first`/`last` select EventIDs; `scale` multiplies the momenta |
+| `fieldmap NAME file= [scale=] [position=] [rotation=] [interpolation=spline\|centripetal\|linear] [time=] [t0=] [trigger=]` | a B or E field map (see "Fields"); a folder is a map in z slices |
+| `field NAME uniform B=bx,by,bz E=ex,ey,ez [size=x,y,z] [position=] [rotation=] [scale=] [time=] [t0=] [trigger=]` | a uniform field (B in tesla, E in kV/mm), everywhere or inside a box |
+| `trigger NAME start=PARTS [veto=PARTS window=ns] [particle=mu+] [vetoParticle=]` | a per-event trigger that switches fields on (see "Triggers") |
+| `spin [edm=e·cm \| eta=] [particle=mu+] [decay=1] [anomaly=]` | spin tracking (BMT precession) and spin-dependent muon decay; with `edm`/`eta` also the EDM term |
+| `tracking [stepper=dp745\|rk4] [deltaChord=] [deltaOneStep=] [deltaIntersection=] [epsMin=] [epsMax=] [minStep=] [maxStep=]` | accuracy of tracking in fields (lengths in mm); defaults: Dormand–Prince 7/4/5, deltaChord 0.01, deltaOneStep 0.001, deltaIntersection 0.0001, epsMin 1e-9, epsMax 1e-7, minStep 0.001 |
+| `beam file= [first=] [last=] [scale=1] [position=] [rotation=]` | primaries from a G4beamline BLTrackFile: `x y z Px Py Pz t PDGid EventID TrackID ParentID Weight [Sx Sy Sz]`, mm (or a `#cm`/`#m` unit line) and MeV/c; `first`/`last` select EventIDs; `scale` multiplies the momenta; `position`/`rotation` place the file's frame (positions `R·x + position`, momenta and spins `R·p`) |
 | `beam particle=mu+ momentum=28 \| energy=… [position=] [direction=]` | or a particle gun (momentum in MeV/c, or kinetic energy in MeV) |
+| `beam … polarization=sx,sy,sz` | the initial spin (gun, or a beam file without spin columns; for a file it is in the file's frame, like its spin columns) |
 | `physics LIST [stepmax=mm]` | a Geant4 reference physics list by name (default `FTFP_BERT`); `stepmax` limits the step in every volume |
+| `trajectories colors="mu+:#f08c00,e-:#ff2a2a"` | display colours of the run's tracks in the GUI, by Geant4 particle name (others: positive blue, negative red, neutral green, as in Geant4). Set by right-clicking a particle in the GUI |
 | `run [events=1000] [threads=1] [seed=] [tracks=20]` | `tracks`: trajectories of the first N events are kept for the GUI; without `seed` a random one is used and recorded |
-| `output [dir=results/<file>] [virtual=1] [edep=1]` | where `DetectorOutput.root` (trees `VirtualOutput`, `DetectorOutput`), `metadata.json`, `overlaps.json` and `tracks/` go |
+| `output [dir=results/<file>] [virtual=1] [edep=1] [trigger=1] [format=root\|csv]` | where `DetectorOutput.root` (trees `VirtualOutput`, `DetectorOutput`, `TriggerOutput`), `metadata.json`, `overlaps.json` and `tracks/` go; `csv` writes one CSV file per tree instead (no ROOT needed to read it; with several threads, one file per tree and thread: `…_t0.csv`, `…_t1.csv`, …) |
 
 An unknown command or attribute is an **error**, never silently ignored.
+
+**Colours** (`color=` of parts, imports and overrides) are display only: `r,g,b[,a]` (0–1) or a hex code `"#rrggbb"` / `"#rrggbbaa"` (quoted, since `#` starts a comment). Without one, a part has its CAD file's colour, else its material's.
 
 ### Shapes for `part` / `virtualdetector`
 
@@ -66,9 +74,90 @@ import cad/assembly.step name=asm tol=0.01 mode=auto material=G4_Al sha=01234567
 - **`sha=`** pins the file. If the file changes (for example after a re-export from CAD), the compile fails until the change has been reviewed (CAD tab → Compare → Use the new version → review the new `sha=`).
 - **`units=`** is for STL files only (STL carries no unit). STEP units are converted to mm automatically.
 
+## GDML import (optional)
+
+Accelotl models are built from CAD and in the GUI. For a group that already has a Geant4 application, importing its geometry as GDML is a quick way to start without first rebuilding the model in CAD:
+
+```
+import my_app_geometry.gdml name=app
+  override app/Calorimeter_PV/* sensitive=edep
+  override app/Target_PV material=G4_W
+```
+
+- **The file:** as written by Geant4's `G4GDMLParser::Write` (or any GDML following its conventions). The address suffixes Geant4 appends to names (`Target_PV0x55d0…`) are removed.
+- **Parts:** every placed volume below the file's world volume becomes a part `NAME/<physvol path>`, e.g. `app/Detector_PV/Layer_PV:3`; a name used more than once in the same mother gets `:2`, `:3`, …. Volumes stay inside their mother volumes, as in Geant4 (so daughters are not overlaps).
+- **Exactly the source geometry:** the runner builds each solid with Geant4's own class and parameters, without meshing: box, tube, cut tube, cone, polycone, generic polycone, polyhedra, sphere, orb, torus, trd, trap, para, elliptical tube, ellipsoid, extruded solid, tessellated solid, union, subtraction, intersection and multi-union. Anything else (e.g. reflections, replicas, assemblies, twisted solids) is an error naming it.
+- **In the GUI** each solid is also built as an exact B-rep, used for the section view, exact measurements and the STEP export (so a Geant4 geometry can be opened in CAD). Its display mesh is measured against the B-rep like a CAD import (`tol`, `angtol`); tessellated solids are shown and measured as their facets.
+- **Materials** come from the file: Geant4's NIST materials (`G4_…`) by name; the others are defined from their composition, with the elements as Geant4's natural isotope mixtures (by Z), and with the file's density, state, temperature, pressure and mean excitation energy. A name that collides with a material of the `.acc` file gets the import's name as a prefix.
+- **Not used:** the file's world volume (the `.acc` file's `world` applies; the import reports the file's world size and material), optical properties and surfaces.
+- **Overrides** work as for CAD imports (`material color tol angtol offset rotate enabled sensitive`). Moving or disabling a mother moves or disables its daughters with it.
+- **Units and rotations** follow Geant4's GDML reader: lengths default to mm and angles to rad; a placement's rotation angles (x, y, z) give R = Rz·Ry·Rx, and the volume is placed with R⁻¹; a boolean's second solid with R itself.
+
+## Fields
+
+```
+fieldmap solenoid file=maps/solenoid.fld                              # radial (r, z) or 3D, B or E
+fieldmap channel file=maps/channel.fld position=0,0,-300 rotation=Y(-30) scale=1.02
+fieldmap pulsed file=maps/coil/ scale=250 time=maps/pulse.txt t0=100      # a pulsed field (map for 1 A, 250 A)
+field drift uniform E=0.5,0,0 size=40,40,200                          # kV/mm, inside a box
+spin edm=1e-19                                                        # e*cm, for mu+ (or eta=)
+```
+
+- **Field-map files** use the grid export format of Ansys Maxwell: two header lines, then one data line per grid node, with z running fastest (radial maps: r, then z):
+
+  ```
+  Grid Output Min: [-50mm -100mm -500mm] Max: [50mm 100mm 100mm] Grid Size: [2mm 2mm 2mm]
+  Vector data "Smooth(B_Vector)" # Field: tesla # Length: mm
+  -50 -100 -500 -0.0010157 -0.0000801 0.0002680
+  ```
+
+  - **Line 2 options:**
+    - `B_Vector` or `E_Vector`;
+    - `Field:`: T, tesla, mT, gauss for B; V/m, kV/m, MV/m, V/mm, kV/mm, kV/cm for E;
+    - `Length:`: mm, cm or m;
+    - `Radial: True`: the grid is (r, z) and the data lines are `r z Fr Fz`;
+    - `Rotation: x a y b z c [deg|rad]` and `Translation: x a y b z c [mm|cm|m]`: the map's own placement, applied before the `.acc` file's `position=`/`rotation=`.
+  - **`Step:`** is accepted for `Grid Size:`.
+- **Strict reading:** without `Length:`, the length unit is the one that puts the data on the grid nodes (mm, cm or m). Every data line must sit on its node, and the node count must match. Any inconsistency is an error naming the file and line, never a guess.
+- **Field values** are stored in single precision.
+- **Interpolation:**
+  - `spline` (the default) is a uniform Catmull–Rom spline through the four nearest nodes per axis. It is exact for fields up to quadratic.
+  - `centripetal` is a centripetal Catmull–Rom spline. Along each axis, the knots are spaced by √|ΔF|, the distance between neighbouring field vectors, and the curve is evaluated with the Barry–Goldman pyramid. The axes are interpolated one after the other: x (or r) first, then y, then z. It overshoots less than `spline` where a map changes abruptly. However, it is exact only for linear fields, and its knots couple the field components. Where two neighbouring vectors are equal (for example in a field-free region), the knot interval is zero, and that cell is interpolated linearly.
+  - `linear` is trilinear.
+  - At a map's border, both splines use ghost nodes extrapolated quadratically from the three nearest nodes, so `spline` stays exact for quadratic fields up to the border. On the axis of a radial map that starts at r = 0, the ghost node at −r is set by symmetry (Br odd, Bz even). An axis with only two nodes is interpolated linearly.
+- **Outside a map the field is zero.** All maps and uniform fields add up.
+- **Time profiles** (`time=`): a first line `t_min t_max t_step` (ns), then lines `t I`. The field is multiplied by `I(t − t0)`, linearly interpolated, and is zero outside the profile.
+- **Spin:** `spin` switches on spin tracking: the BMT equation, with each particle's anomaly taken from its magnetic moment. With `decay=1` (the default), muons decay with their spin.
+- **EDM:**
+  - `edm=` is the electric dipole moment d in e·cm, converted to Geant4's η (d = η·eħ/(4mc)) with the mass of `particle=`; `eta=` gives η directly.
+  - With an EDM the anomaly is a fixed value, the muon's by default (change it with `anomaly=`).
+  - In a magnetic field the spin then precesses about an axis tilted by δ, with tan δ = ηβ/(2a).
+- **Field probe:** the GUI evaluates fields with the runner's own code (`accrun PACKAGE --probe`), so probed values are exactly what Geant4 uses. For a triggered field, the probe time counts from the trigger.
+
+## Triggers
+
+A trigger switches fields on in each event, at a delay after a particle hits a part, unless a veto part is hit first: for example a pulsed kicker that fires after a particle passes an entrance counter, unless a veto counter sees it.
+
+```
+trigger kick start=Entrance veto=Veto window=20 particle=mu+
+fieldmap kicker file=maps/kicker/ scale=250 time=maps/pulse.txt t0=150 trigger=kick
+```
+
+- **`start=` and `veto=`** are part names or patterns (as in `override`), comma-separated. Any part works; it does not need to be `sensitive`.
+- **`particle=`** (default `mu+`) arms the trigger, and **`vetoParticle=`** (default: the same as `particle=`) vetoes it. Both take Geant4 particle names (comma-separated), `charged` or `any`.
+- **In each event:**
+  1. **Arm:** the first step of an arming particle that starts inside a start part sets the trigger time: the moment the particle hits the part.
+  2. **Veto:** a step of a veto particle that starts inside a veto part, at a time between the trigger time and the trigger time + `window` (ns).
+  3. **Decide:** at the trigger time + `window`, the trigger fires unless it was vetoed. It decides once per event; a later crossing does not re-arm it.
+- **Fields with `trigger=NAME`** are off unless the trigger fired. Their `t0` is the delay after the trigger time: with `time=`, the field is multiplied by `I(t − trigger time − t0)`; without it, the field is on from the trigger time + `t0`. Several fields can share a trigger. Fields without `trigger=` are not affected.
+- **A field cannot start before the decision:** the compiler rejects a field that could be non-zero before the end of its trigger's window (`t0` plus the first time with non-zero current in `time=`). Real electronics have the same constraint.
+- **Causality.** Geant4 tracks particles one after the other, not in time order: a secondary is tracked after its parent has finished. So that a veto by a secondary (for example a decay positron) still counts, every particle that reaches the decision time is held back until all particles before that time have been tracked; then the trigger decides and the held particles continue. Arming should come from the primary (or a particle tracked before the field matters), which is the case for one beam particle per event.
+- **A field switched on instantly** (no `time=`) is a jump in time; the integration step across it is accurate to about 1e-4 mm. Pulses from a time profile are continuous.
+- **Output:** the `TriggerOutput` tree (see "Output") and, per trigger, the numbers of armed, fired and vetoed events in the run log and `metadata.json`.
+
 ## Output (accrun)
 
-`DetectorOutput.root` holds two trees:
+`DetectorOutput.root` holds these trees:
 
 - `VirtualOutput`: one row per crossing of a virtual detector, recorded when a step ends on a boundary:
   - `EventID, DetName, TrackID, ParticleID, DetectorID`;
@@ -76,7 +165,15 @@ import cad/assembly.step name=asm tol=0.01 mode=auto material=G4_Al sha=01234567
 - `DetectorOutput`: energy deposits in `sensitive=edep` volumes. Consecutive steps of the same track and particle in the same volume within 1 ns and 1 mm are merged:
   - `EventID, DetName, TrackID, ParticleID, DetectorID`;
   - `Edep` (keV), `Time` (µs), `pos_*` (mm), `mom_*` (MeV/c).
+- `TriggerOutput` (when the file has triggers): one row per event and armed trigger:
+  - `EventID, Trigger, Fired, Vetoed`;
+  - `StartTime,us`, `StartPart`, `StartTrackID`, `StartParticleID`: when, where and by which particle it was armed;
+  - `VetoTime,us` (−1 without a veto), `VetoPart`, `VetoTrackID`, `VetoParticleID`.
 - `DetName` is the Accelotl part name. `DetectorID` is its index.
 - `EventID` is the beam file's EventID (with a gun: the Geant4 event number).
 
-`metadata.json` records the Geant4 version, physics list, threads, seed, events, timings, the `.acc` file and its checksum, and how many mesh facets Geant4 rejected (should be 0).
+`metadata.json` records the Geant4 version, physics list, threads, seed, events, timings, the `.acc` file and its checksum, how many mesh facets Geant4 rejected (should be 0), the trigger counts, and how many stuck tracks were killed (should be 0). A geometry check (no events) writes the same record to `check.json` instead, and leaves the last run's `metadata.json` and trajectories alone.
+
+`tracks/thread_N.txt` holds the trajectories of the first `run tracks=N` events, for the GUI: a line `T event EventID TrackID PDG points charge name` (charge in e, the Geant4 particle name), then one `x y z` line (mm) per step point.
+
+**Stuck tracks.** A track that takes 10,000 consecutive steps shorter than 1 nm (less than 10 µm in all) is killed, and reported in the run log (the first 20, with event, particle, place and process) and in `metadata.json` (`stuck_tracks_killed`). This happens, for example, to a ~0 eV electron in matter with a strong E field: it gains from the field what it loses by ionisation, creeps on by picometres per step, and would otherwise never finish. Normal tracks never come close to this.

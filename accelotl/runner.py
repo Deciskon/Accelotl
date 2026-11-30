@@ -131,6 +131,8 @@ def read_tracks(out_dir, max_tracks=500):
                 for _ in range(n):
                     pts.extend(float(x) for x in fh.readline().split())
                 tracks.append({"event": int(w[1]), "input_event": int(w[2]), "track": int(w[3]), "pdg": int(w[4]), "n": n,
+                               "charge": float(w[6]) if len(w) > 6 else None,      # e; older files have none
+                               "name": w[7] if len(w) > 7 else None,               # the Geant4 particle name
                                "xyz": base64.b64encode(pts.tobytes()).decode()})
                 head = fh.readline()
     tracks.sort(key=lambda t: (t["event"], t["track"]))

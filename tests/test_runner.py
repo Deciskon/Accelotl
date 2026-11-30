@@ -67,6 +67,22 @@ class Runner(unittest.TestCase):
             self.assertAlmostEqual(v["density"], rho, delta=1e-12 * rho)
         self.assertEqual(sum(x["rejected"] for x in dump["meshes"]), 0)
 
+    def test_stuck_tracks_are_killed_and_reported(self):
+        # 50 keV electrons pushed into plastic by 10 kV/mm: near the end of their range they gain from the field what
+        # they lose by ionisation and creep on by picometres per step; without the guard the run never ends
+        text = ("world material=G4_Galactic size=100,100,100\n"
+                "part Block box size=10,10,10 material=G4_PLASTIC_SC_VINYLTOLUENE\n"
+                "field e uniform E=0,0,-10\n"
+                "beam particle=e- energy=0.05 position=0,0,-20 direction=0,0,1\n"
+                "run events=5 threads=1 seed=1\noutput format=csv\n")
+        m, out, dump, lines = run_acc(self, text)
+        md = runner.read_json(os.path.join(out, "metadata.json"))
+        self.assertGreater(md["stuck_tracks_killed"], 0)
+        warn = [l for l in lines if "killed a stuck track" in l]
+        self.assertEqual(len(warn), min(20, md["stuck_tracks_killed"]))
+        self.assertIn("steps shorter than 1 nm", warn[0])
+        self.assertTrue(any(f"WARNING {md['stuck_tracks_killed']} stuck track(s) killed" in l for l in lines))
+
     def test_primitives_are_built_exactly(self):
         m, out, dump, _ = run_acc(self, GEOMETRY, no_run=True)
         self.assertGeometryMatches(m, dump)
@@ -112,6 +128,35 @@ class Runner(unittest.TestCase):
         import array, base64
         z0 = array.array("f", base64.b64decode(mu[0]["xyz"]))[2]
         self.assertAlmostEqual(z0, -50.0, places=4)             # -5 cm
+
+    def test_beam_file_placement(self):
+        # the file's frame is placed with position= and rotation=: x -> R x + T; momenta and spins -> R p
+        rows = ["1 2 0 0 0 28 0 -13 1 0 0 1 1 0 0",        # with a spin column
+                "-3 1 0 0 0 28 0 -13 2 0 0 1"]             # without: polarization= (in the file's frame)
+        T, b = (5.0, 10.0, -20.0), -30.0
+        text = ("world material=G4_Galactic size=600,600,600\n"
+                f"virtualdetector vd box size=400,400,0.01 position={T[0] + 50 * math.sin(math.radians(b))},{T[1]},"
+                f"{T[2] + 50 * math.cos(math.radians(b))} rotation=Y({b})\n"
+                f"beam file=beam.txt position={T[0]},{T[1]},{T[2]} rotation=Y({b}) polarization=0,0,1\n"
+                "run events=2 threads=1 seed=3\noutput format=csv\n")
+        m, out, dump, lines = run_acc(self, text, files={"beam.txt": "\n".join(rows) + "\n"})
+        from test_fields import read_csv_ntuple
+        hits = {int(h["EventID"]): h for h in read_csv_ntuple(out, "VirtualOutput") if h["TrackID"] == "1"}
+        R = geom.rotation_matrix([("Y", b)])
+        for ev, local, spin in ((1, (1, 2, 50.005), (1, 0, 0)), (2, (-3, 1, 50.005), (0, 0, 1))):   # the step in the VD ends on its exit face
+            h = hits[ev]
+            x = [a + c for a, c in zip(geom.mvec(R, local), T)]
+            for k, key in enumerate(("pos_x,mm", "pos_y,mm", "pos_z,mm")):
+                self.assertAlmostEqual(float(h[key]), x[k], delta=1e-3, msg=f"event {ev} {key}")
+            pdir = geom.mvec(R, (0, 0, 1))
+            for k, key in enumerate(("mom_x,MeV/c", "mom_y,MeV/c", "mom_z,MeV/c")):
+                self.assertAlmostEqual(float(h[key]), 28 * pdir[k], delta=1e-3, msg=f"event {ev} {key}")
+            s = geom.mvec(R, spin)
+            for k, key in enumerate(("s_x", "s_y", "s_z")):
+                self.assertAlmostEqual(float(h[key]), s[k], delta=1e-5, msg=f"event {ev} {key}")
+        mean = [a + c for a, c in zip(geom.mvec(R, (-1, 1.5, 0)), T)]          # the GUI preview is placed too
+        for a, c in zip(m.beams[0]["position"], mean):
+            self.assertAlmostEqual(a, c, delta=1e-9)
 
     def test_primary_outside_the_world_is_a_compile_error(self):
         m = compiler.compile_text("world material=G4_Galactic size=100,100,100\npart a box size=10,10,10 material=G4_Al\n"

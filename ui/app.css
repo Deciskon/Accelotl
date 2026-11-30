@@ -102,7 +102,7 @@ h2 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 .banner { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; gap: 10px; align-items: center; padding: 7px 12px; border-radius: 6px; background: var(--chg); color: #fff; font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
 .banner .btn { background: #fff; color: var(--chg); border-color: #fff; }
 .gizmobar { position: absolute; top: 56px; left: 50%; transform: translateX(-50%); z-index: 4; display: flex; gap: 6px; align-items: center; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 12.5px; }
-.ctx, .picker { position: absolute; z-index: 20; min-width: 200px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 6px 18px rgba(0,0,0,.18); font: 500 12.5px var(--font); }
+.ctx, .picker { position: fixed; z-index: 20; min-width: 200px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 6px 18px rgba(0,0,0,.18); font: 500 12.5px var(--font); }
 .ctx button { display: block; width: 100%; text-align: left; padding: 5px 10px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
 .ctx button:hover, .ctx button:focus-visible { background: color-mix(in srgb, var(--accent) 16%, transparent); outline: none; }
 .ctx hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
@@ -182,3 +182,33 @@ label.mini input[type=text] { padding: 2px 5px; border: 1px solid var(--line); b
 .mlist .ov { cursor: pointer; border-left-color: var(--err); }
 .mlist .ov.small { border-left-color: var(--warn); opacity: .8; }
 .mlist .ov:hover { background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+
+/* ---- fields */
+.probebar { position: absolute; top: 88px; left: 50%; transform: translateX(-50%); z-index: 4; display: flex; gap: 8px; align-items: center; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.chart { display: block; width: 100%; height: auto; margin-top: 4px; background: var(--soft); border-radius: 4px; }
+.chart text { font: 9px var(--mono); fill: var(--muted); }
+.mlist .m .acts { display: flex; gap: 5px; margin-top: 3px; }
+
+/* the panel's width: drag its edge (double-click: back to the default) */
+.splitter { flex: none; width: 5px; margin-left: -3px; cursor: col-resize; position: relative; z-index: 5; }
+.splitter:hover, .splitter.drag { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.collapsed .splitter { display: none; }
+body.resizing, body.resizing * { cursor: col-resize !important; user-select: none !important; }
+/* the right-click menu of a part: its properties on top, then the actions */
+.ctx { max-height: calc(100vh - 16px); overflow-y: auto; }
+.ctx .card { width: 330px; padding: 6px 8px 4px; gap: 6px; }
+.ctx .card .row .btn { margin-top: 2px; }
+.colrow { display: flex; gap: 6px; align-items: center; }
+.colrow input { width: 86px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); font: 12px var(--mono); color: inherit; }
+.colrow input.pending { border-color: var(--chg); }
+.swatch { width: 26px; height: 22px; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; padding: 0; }
+/* the colour popup: Qt's 48 basic colours (Geant4's Qt GUI), a spectrum and a hex field */
+.colorpop { position: fixed; z-index: 30; width: 300px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 6px 18px rgba(0,0,0,.22); font: 500 12.5px var(--font); }
+.colorpop .ttl { font-size: 12px; color: var(--muted); margin: 0 0 6px; word-break: break-all; }
+.cpgrid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 3px; }
+.cpgrid button { aspect-ratio: 1; border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent); border-radius: 3px; padding: 0; cursor: pointer; }
+.cpgrid button:hover, .cpgrid button.cur { outline: 2px solid var(--accent); outline-offset: 1px; }
+.colorpop input[type=color] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: pointer; }
+.colorpop input[type=text] { width: 84px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); font: 12px var(--mono); color: inherit; }
+#trkList { max-height: 24vh; }
+#trkList .it.hl { background: color-mix(in srgb, var(--accent) 14%, transparent); }

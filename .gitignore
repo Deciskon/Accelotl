@@ -18,7 +18,8 @@ tests/ui/package-lock.json
 acc.local
 .venv
 
-# CAD files dropped into the top folder
+# CAD and GDML files dropped into the top folder
 /*.step
 /*.stp
 /*.stl
+/*.gdml

@@ -27,6 +27,15 @@ std::vector<BeamParticle> loadBeamFile(const Json& beam) {
   const bool hasFirst = beam.has("first"), hasLast = beam.has("last");
   const long first = hasFirst ? beam["first"].i() : 0, last = hasLast ? beam["last"].i() : 0;
   double lengthUnit = 1.0;   // mm
+  // placement of the file's frame (beam position= rotation=): x -> R x + T, p -> R p, s -> R s
+  double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, T[3] = {0, 0, 0};
+  if (beam.has("rotation")) { const auto r = beam["rotation"].vec(); for (int i = 0; i < 9; ++i) R[i] = r.at(i); }
+  if (beam.has("position")) { const auto p = beam["position"].vec(); for (int i = 0; i < 3; ++i) T[i] = p.at(i); }
+  auto place = [&](double& x, double& y, double& z, const double* t) {
+    const double a = R[0] * x + R[1] * y + R[2] * z, b = R[3] * x + R[4] * y + R[5] * z, c = R[6] * x + R[7] * y + R[8] * z;
+    x = a + t[0]; y = b + t[1]; z = c + t[2];
+  };
+  const double zero[3] = {0, 0, 0};
   std::vector<BeamParticle> out;
   std::string line;
   int lineNo = 0;
@@ -53,6 +62,9 @@ std::vector<BeamParticle> loadBeamFile(const Json& beam) {
     if (b.hasSpin) { b.sx = v[12]; b.sy = v[13]; b.sz = v[14]; }
     if (hasFirst && b.eventId < first) continue;
     if (hasLast && b.eventId > last) continue;
+    place(b.x, b.y, b.z, T);
+    place(b.px, b.py, b.pz, zero);
+    if (b.hasSpin) place(b.sx, b.sy, b.sz, zero);
     out.push_back(b);
   }
   if (out.empty()) throw std::runtime_error("no particles read from " + file + " (12 or 15 columns per line expected)");

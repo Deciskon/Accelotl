@@ -183,21 +183,18 @@ window.G4BL = (function () {
     if (!s._v) { s._v = s.vertices_b64 ? b64(s.vertices_b64, Float32Array) : s.vertices; s._f = s.faces_b64 ? b64(s.faces_b64, Uint32Array) : s.faces; delete s.vertices_b64; delete s.faces_b64; }
     return { v: s._v, f: s._f };
   }
-  // the fast path for meshes: straight into a flat-shaded BufferGeometry (no CSG polygons)
+  // the fast path for meshes: an INDEXED BufferGeometry straight from the mesh (no CSG polygons, no normals:
+  // the material shades flat from the screen-space derivatives); 4x less GPU memory than one vertex per corner
   function meshGeometry(THREE, s) {
-    const { v, f } = meshData(s), n = f.length / 3, pos = new Float32Array(9 * n), nor = new Float32Array(9 * n);
+    const { v, f } = meshData(s), n = f.length / 3;
     let vol = 0;
     for (let i = 0; i < n; i++) {
       const a = 3 * f[3 * i], b = 3 * f[3 * i + 1], c = 3 * f[3 * i + 2];
-      const ax = v[a], ay = v[a + 1], az = v[a + 2], bx = v[b], by = v[b + 1], bz = v[b + 2], cx = v[c], cy = v[c + 1], cz = v[c + 2];
-      let nx = (by - ay) * (cz - az) - (bz - az) * (cy - ay), ny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az), nz = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-      const L = Math.hypot(nx, ny, nz) || 1; nx /= L; ny /= L; nz /= L;
-      pos.set([ax, ay, az, bx, by, bz, cx, cy, cz], 9 * i);
-      for (let k = 0; k < 3; k++) { nor[9 * i + 3 * k] = nx; nor[9 * i + 3 * k + 1] = ny; nor[9 * i + 3 * k + 2] = nz; }
-      vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+      vol += (v[a] * (v[b + 1] * v[c + 2] - v[b + 2] * v[c + 1]) - v[a + 1] * (v[b] * v[c + 2] - v[b + 2] * v[c]) + v[a + 2] * (v[b] * v[c + 1] - v[b + 1] * v[c])) / 6;
     }
     const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.BufferAttribute(pos, 3)); g.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
+    g.setAttribute("position", new THREE.BufferAttribute(v instanceof Float32Array ? v : new Float32Array(v), 3));
+    g.setIndex(new THREE.BufferAttribute(f instanceof Uint32Array ? f : new Uint32Array(f), 1));
     return { geometry: g, volume: vol, faces: n };
   }
   function tessellated(s) {
@@ -206,22 +203,31 @@ window.G4BL = (function () {
     return out;
   }
   // its feature edges from the index structure (featureEdges tests every edge against every polygon,
-  // too slow for 10^4 facets): an edge is drawn unless its two triangles meet below thresholdDeg
+  // too slow for 10^4 facets): an edge is drawn unless its two triangles meet below thresholdDeg.
+  // Typed arrays and integer keys only (no objects per vertex): fast enough for 10^6 triangles.
   function meshEdges(THREE, s, thresholdDeg) {
-    const cosT = Math.cos(thresholdDeg * DEG), { v, f } = meshData(s), nV = v.length / 3, first = new Map(), out = [];
-    const P = j => new V(v[3 * j], v[3 * j + 1], v[3 * j + 2]);
-    const line = (a, b) => { const pa = P(a), pb = P(b); out.push(pa.x, pa.y, pa.z, pb.x, pb.y, pb.z); };
-    for (let i = 0; i + 2 < f.length; i += 3) {
-      const t = [f[i], f[i + 1], f[i + 2]], n = P(t[1]).minus(P(t[0])).cross(P(t[2]).minus(P(t[0])));
-      if (n.length() < 1e-12) continue;
-      const normal = n.unit();
+    const cosT = Math.cos(thresholdDeg * DEG), { v, f } = meshData(s), nV = v.length / 3, nT = f.length / 3;
+    const N = new Float32Array(3 * nT), first = new Map(), out = [];
+    for (let i = 0; i < nT; i++) {
+      const a = 3 * f[3 * i], b = 3 * f[3 * i + 1], c = 3 * f[3 * i + 2];
+      const ux = v[b] - v[a], uy = v[b + 1] - v[a + 1], uz = v[b + 2] - v[a + 2], wx = v[c] - v[a], wy = v[c + 1] - v[a + 1], wz = v[c + 2] - v[a + 2];
+      const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx, L = Math.hypot(nx, ny, nz);
+      if (L < 1e-12) { N[3 * i] = NaN; continue; }
+      N[3 * i] = nx / L; N[3 * i + 1] = ny / L; N[3 * i + 2] = nz / L;
+    }
+    const line = (a, b) => out.push(v[3 * a], v[3 * a + 1], v[3 * a + 2], v[3 * b], v[3 * b + 1], v[3 * b + 2]);
+    for (let i = 0; i < nT; i++) {
+      if (Number.isNaN(N[3 * i])) continue;
       for (let k = 0; k < 3; k++) {
-        const a = t[k], b = t[(k + 1) % 3], key = Math.min(a, b) * nV + Math.max(a, b), other = first.get(key);
-        if (other === undefined) first.set(key, { normal, a, b });
-        else { if (other.normal.dot(normal) < cosT) line(a, b); first.delete(key); }
+        const a = f[3 * i + k], b = f[3 * i + (k + 1) % 3], key = Math.min(a, b) * nV + Math.max(a, b), other = first.get(key);
+        if (other === undefined) first.set(key, i);
+        else {
+          if (N[3 * other] * N[3 * i] + N[3 * other + 1] * N[3 * i + 1] + N[3 * other + 2] * N[3 * i + 2] < cosT) line(a, b);
+          first.delete(key);
+        }
       }
     }
-    for (const e of first.values()) line(e.a, e.b);   // unmatched: an open surface's border
+    for (const [key, i] of first) { const a = Math.floor(key / nV), b = key - a * nV; line(a, b); }   // unmatched: an open surface's border
     const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(out, 3));
     return g;
   }
@@ -341,7 +347,9 @@ window.G4BL = (function () {
           else { const polys = polygons(solid); cache[p.solid] = { geometry: geometry(THREE, polys), edges: featureEdges(THREE, polys, EDGE_DEG), volume: volume(polys), faces: polys.length }; }
         }
         const g = cache[p.solid], [r, gg, b, a] = p.color;
-        const mat = new THREE.MeshLambertMaterial({ color: new THREE.Color(r, gg, b), side: THREE.DoubleSide });
+        // flat shading from the screen-space derivatives (works without normals, so meshes stay indexed);
+        // no specular light: looks like the diffuse (Lambert) shading
+        const mat = new THREE.MeshPhongMaterial({ color: new THREE.Color(r, gg, b), side: THREE.DoubleSide, flatShading: true, specular: 0x000000, shininess: 0 });
         item.mesh = new THREE.Mesh(g.geometry, mat); item.mesh.matrixAutoUpdate = false; item.mesh.matrix.copy(M); item.mesh.userData.item = item;
         item.edges = new THREE.LineSegments(g.edges, new THREE.LineBasicMaterial({ color: new THREE.Color(colors.edge), transparent: true, opacity: 0.45, depthWrite: false }));
         item.edges.matrixAutoUpdate = false; item.edges.matrix.copy(M);

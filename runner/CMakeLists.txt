@@ -49,7 +49,7 @@ if(_g4cfg MATCHES "set\\(Geant4_gdml_FOUND ON\\)")
   endif()
 endif()
 
-add_executable(accrun accrun.cc src/Package.cc src/Detector.cc src/Sensitive.cc src/Actions.cc src/Checks.cc)
+add_executable(accrun accrun.cc src/Package.cc src/Detector.cc src/Sensitive.cc src/Actions.cc src/Checks.cc src/Fields.cc src/Trigger.cc)
 target_include_directories(accrun PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(accrun PRIVATE -Wall -Wextra)
 

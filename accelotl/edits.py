@@ -108,6 +108,16 @@ def apply_op(text, op, scene_index, params):
     """One operation -> (new_text, label)."""
     stmts, _ = syntax.parse(text)
     kind = op.get("op")
+    if kind == "trajectories":                # the display colours of the tracks: `trajectories colors=...`
+        value = op.get("value") or ""
+        st = next((s for s in stmts if s.command == "trajectories"), None)
+        if st is not None:
+            text = set_value(text, st, "colors", value) if value else remove_statement(text, st)
+        elif value:
+            anchor = next((s for s in stmts if s.command == "run"), stmts[-1] if stmts else None)
+            line = f"trajectories colors={syntax.quote(value)}"
+            text = insert_after(text, anchor, line) if anchor is not None else text.rstrip("\n") + "\n" + line + "\n"
+        return text, op.get("label") or f"track colours: {value or 'Geant4 defaults'}"
     if kind == "set_import":
         st = _find(stmts, "import", op["target"], params)
         if st is None:

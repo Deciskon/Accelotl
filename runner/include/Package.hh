@@ -28,7 +28,8 @@ struct Package {
 };
 
 // Reads the BLTrackFile named by the package's beam (positions mm, or cm/m after a unit line;
-// momenta scaled by beam.scale); keeps EventIDs in [first, last] when given.
+// momenta scaled by beam.scale); keeps EventIDs in [first, last] when given. With beam.rotation/
+// position the file's frame is placed: positions R x + T, momenta and spins R p.
 std::vector<BeamParticle> loadBeamFile(const Json& beam);
 
 }  // namespace acc

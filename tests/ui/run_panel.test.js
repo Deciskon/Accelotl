@@ -43,11 +43,78 @@ const errors = [];
     $("runEvents").value = "500"; $("runThreads").value = "2";
     $("runBtn").click();
     await until(() => /simulation: (done|failed)/.test($("runState").textContent), 120000, "run");
-    await until(() => !$("trkRow").hidden, 10000, "tracks");
+    await until(() => !$("trkBox").hidden, 10000, "tracks");
     step("run: 500 events simulated, metadata shown", $("runInfo").textContent.includes("500 events") && $("runState").textContent === "simulation: done", $("runInfo").textContent.split("\n")[0]);
     step("tracks of the first events are drawn", D.J.tracks.children.length > 0, $("trkCount").textContent);
+    // Geant4's default colours by charge (the runner records each particle's charge and name)
+    const cats = new Set(D.J.data.map(d => d.cat)), hex = D.J.tracks.children.map(c => c.material.color.getHexString());
+    step("tracks coloured by charge, as in Geant4", D.J.data.every(d => d.q !== undefined && d.name) && cats.has("pos") && hex.includes("2060ff"), [...cats].join(",") + " " + [...new Set(hex)].join(","));
+    step("tracks in front of the geometry", D.J.tracks.children.every(c => c.material.depthTest === false));
+    const nAll = D.J.tracks.children.length, names = [...new Set(D.J.data.map(d => d.name))];
+    const prows = () => [...w.document.querySelectorAll("#trkList .it")];
+    step("one row per particle, with its colour and count", prows().length === names.length && prows().every(r => r.querySelector("i").style.background), names.join(", "));
+    const first = prows()[0].dataset.name, nFirst = D.J.data.filter(d => d.name === first).length, prow = () => prows().find(r => r.dataset.name === first);
+    prow().querySelector(".eye").click();
+    step("the eye hides a particle", D.J.tracks.children.length === nAll - nFirst && prow().classList.contains("off"), `${first}: ${D.J.tracks.children.length} of ${nAll}`);
+    prow().querySelector(".eye").click();
+    prow().dispatchEvent(new w.MouseEvent("click", { bubbles: true, ctrlKey: true }));
+    step("Ctrl+click: only this particle", D.J.tracks.children.length === nFirst);
+    prow().dispatchEvent(new w.MouseEvent("click", { bubbles: true, ctrlKey: true }));
+    step("Ctrl+click again: all back", D.J.tracks.children.length === nAll);
+    $("trkEvent").value = $("trkEvent").options[1].value; $("trkEvent").dispatchEvent(new w.Event("change"));
+    step("one event at a time", D.J.tracks.children.length > 0 && D.J.tracks.children.length < nAll, `event ${$("trkEvent").value}: ${D.J.tracks.children.length}`);
+    $("trkEvent").value = "all"; $("trkEvent").dispatchEvent(new w.Event("change"));
+    // right-click: the particle's colour, kept in the code (trajectories colors=)
+    prow().dispatchEvent(new w.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 300, clientY: 400 }));
+    step("right-click on a particle: the colour popup", !$("colorPop").hidden && $("cpTitle").textContent.includes(first));
+    $("cpGrid").querySelector('[data-hex="#ffaa00"]').click();
+    await sleep(50);
+    const mine = D.J.tracks.children.filter(c => c.material.color.getHexString() === "ffaa00").length;
+    step("the particle's tracks take the colour; a pending change", mine === nFirst && $("bannerText").textContent.startsWith("1 change") && prow().querySelector("i").style.background.includes("255, 170, 0"),
+         `${mine} of ${nFirst}; ${$("bannerText").textContent}`);
+    $("keepAll").click();
+    await until(() => $("banner").hidden, 30000, "keep");
+    step("kept in the code as trajectories colors=", new RegExp(`trajectories colors="${first.replace(/[+]/g, "\\+")}:#ffaa00"`).test($("code").value),
+         ($("code").value.split("\n").find(l => l.startsWith("trajectories")) || "(none)"));
+    step("the colour stays after reloading the scene", D.J.tracks.children.filter(c => c.material.color.getHexString() === "ffaa00").length === nFirst);
     $("showTracks").checked = false; $("showTracks").dispatchEvent(new w.Event("change"));
-    step("tracks can be hidden", D.J.tracks.visible === false);
+    step("tracks can be hidden", D.J.tracks.visible === false && D.J.trkBtn.getAttribute("aria-pressed") === "false");
+    D.J.trkBtn.click();
+    step("the tracks button in the show bar toggles them", D.J.tracks.visible === true && $("showTracks").checked);
+    // a geometry check after the run keeps the run's trajectories and its metadata (it records itself in check.json)
+    const nData = D.J.data.length;
+    $("checkBtn").click();
+    await until(() => /geometry check: (done|failed)/.test($("runState").textContent), 120000, "check after the run");
+    const st2 = await (await w.fetch("/api/job?tracks=1", { headers: { "X-Accelotl-Token": w.ACCELOTL_TOKEN } })).json().catch(() => ({}));
+    step("a geometry check keeps the run's tracks", D.J.data.length === nData && nData > 0 && (st2.tracks || []).length > 0, `${D.J.data.length} trajectories, ${(st2.tracks || []).length} on disk`);
+    // ---- fields: list, outlines, probe, profile
+    const rowsF = w.document.querySelectorAll("#fieldList .it");
+    step("fields listed and outlined", !$("fieldsBox").hidden && rowsF.length === 2 && D.F.group.children.length === 4, [...rowsF].map(r => r.textContent).join(" | "));
+    w.document.querySelector('#measureModes button[data-m="field"]').click();
+    step("field mode shows the probe bar", !$("probebar").hidden);
+    $("probeAt").value = "20,0,100"; $("probeGo").click();
+    await until(() => D.MZ.list.length === 1, 20000, "probe");
+    const fm = D.MZ.list[0];
+    // at (20, 0, 100): the solenoid (1.5 T, |z| <= 150) + the map at local (20, 0, 0): 0.1 + 0.02 = 0.12 T
+    step("probe returns the exact field", /\|B\| 1\.62000/.test(fm.summary), fm.summary + " | " + fm.detail.split("\n")[0]);
+    // a distance between the blocks, then the field along it
+    w.document.querySelector('#measureModes button[data-m="distance"]').click();
+    const screenOf = id => {
+      const { V } = D, it = V.items.get(id); V.scene3.updateMatrixWorld(); V.camera.updateMatrixWorld();
+      const c = new w.THREE.Box3().setFromObject(it.mesh).getCenter(new w.THREE.Vector3()).project(V.camera);
+      return { clientX: (c.x + 1) / 2 * 1200, clientY: (1 - c.y) / 2 * 800 };
+    };
+    for (const id of ["blockA", "blockB"]) {
+      const p = screenOf(id), o = { bubbles: true, clientX: p.clientX, clientY: p.clientY, button: 0 };
+      const n = D.MZ.pts.length;
+      $("c").dispatchEvent(new w.MouseEvent("pointerdown", o)); $("c").dispatchEvent(new w.MouseEvent("click", o));
+      await until(() => D.MZ.pts.length === n + 1 || D.MZ.list.length === 2, 20000, "distance point");
+    }
+    step("a distance between the blocks", D.MZ.list.length === 2 && D.MZ.list[1].line, D.MZ.list[1] && D.MZ.list[1].summary);
+    w.document.querySelector("#measureList [data-prof]").click();
+    await until(() => D.MZ.list[1].chart, 20000, "profile");
+    step("field profile along the line: chart and CSV", /<svg class="chart"/.test(D.MZ.list[1].chart) && D.MZ.list[1].csv.split("\n").length === 202,
+      D.MZ.list[1].csv.split("\n").slice(0, 2).join(" / "));
   } catch (e) { errors.push("test: " + e.stack); }
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no runtime errors");
   process.exit(errors.length ? 1 : 0);

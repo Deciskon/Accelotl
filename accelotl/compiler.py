@@ -27,7 +27,7 @@ SHAPES = {
 PLACEMENT_KEYS = {"position", "rotation", "material", "color", "enabled", "sensitive"}
 IMPORT_KEYS = {"name", "tol", "angtol", "mode", "material", "color", "position", "rotation", "units", "sha", "cad", "sensitive"}
 OVERRIDE_KEYS = {"material", "color", "mode", "tol", "angtol", "offset", "rotate", "enabled", "sensitive"}
-SENSITIVE = ("none", "edep")
+SENSITIVE = ("none", "edep", "virtual")    # virtual: every crossing is recorded (VirtualOutput), as for virtualdetector
 MODES = ("auto", "exact", "mesh")
 DEFAULT_TOL = 0.01           # mm
 DEFAULT_ANGTOL = 20.0        # deg
@@ -62,6 +62,9 @@ class CadCache:
             if not cad.ocp_available():
                 raise CompileError("STEP import needs OpenCASCADE: pip install cadquery-ocp-novtk")
             data, warns = cad.read_step(path)
+        elif fmt_ == "gdml":
+            from . import gdml
+            data, warns = gdml.read(path), []
         else:
             data, warns = cad.read_stl(path, scale), []
         entry = (st.st_mtime, st.st_size, digest, data, warns, time.time() - t)
@@ -125,7 +128,10 @@ class Model:
         self.solids = {}          # key -> scene solid dict (+ "_mesh"/"_shape" for exports)
         self.placements = []
         self.imports = []
-        self.fieldmaps, self.beams, self.physics, self.output, self.run = [], [], None, None, None
+        self.fields, self.beams, self.physics, self.output, self.run = [], [], None, None, None
+        self.spin, self.tracking = None, {}
+        self.triggers = []        # `trigger` statements (resolved to part names after the imports)
+        self.trajectories = None  # `trajectories colors=...`: display colours of the run's tracks per particle
         self.diagnostics = []
 
 
@@ -196,6 +202,7 @@ def compile_text(text, path, params=None, cache=None):
     names_seen = {}
     overrides = []            # (statement, pattern)
     pending_imports = []
+    pending_triggers = []
     for idx, st in enumerate(stmts):
         cmd = st.command
         try:
@@ -233,10 +240,12 @@ def compile_text(text, path, params=None, cache=None):
                 sens = "virtual" if cmd == "virtualdetector" else st.value("sensitive", "none")
                 if sens not in SENSITIVE + ("virtual",):
                     diag("error", st.get("sensitive"), f"sensitive: one of {', '.join(SENSITIVE)}"); sens = "none"
+                # colour: color= if given, else (display only) the material's colour; detectors a faint cyan
+                dflt = [0.2, 0.75, 0.95, 0.35] if group == "detectors" else materials.display_color(mat, materials.density_of(mat, m.materials))
                 m.placements.append(Placement(
                     id=name, name=name, kind=shape, group=group, line=st.line, solid=key, sensitive=sens,
                     transform=transform_of(st), material=mat,
-                    color=color_of(st, [0.2, 0.75, 0.95, 0.35] if group == "detectors" else [0.62, 0.66, 0.72, 1.0]),
+                    color=color_of(st, dflt), default_color=dflt, color_set=st.get("color") is not None,
                     enabled=(expr.evaluate(en.value, m.params) != 0) if en else True,
                     source={"type": "statement", "command": cmd, "name": name, "line": st.line,
                             "args": {a.key: a.value for a in st.args if a.key}},
@@ -249,19 +258,50 @@ def compile_text(text, path, params=None, cache=None):
                 if not st.positional:
                     raise ExprError("override PATTERN key=value ... (PATTERN: import/part/path, * and ? allowed)")
                 overrides.append(st)
-            elif cmd == "fieldmap":
-                pos = st.positional
-                m.fieldmaps.append({"name": pos[0].value if pos else f"fieldmap{len(m.fieldmaps) + 1}",
-                                    "file": expr.substitute(st.value("file", ""), m.params),
-                                    "scale": num(st, "scale", "1"), "transform": transform_of(st), "line": st.line})
-                f = m.fieldmaps[-1]["file"]
-                if f and not os.path.exists(os.path.join(base, f)):
-                    diag("warning", st.get("file"), f"field map '{f}' not found")
+            elif cmd in ("fieldmap", "field"):
+                _field(st, m, base, cmd, num, vec, transform_of, check_keys, diag)
+            elif cmd == "trigger":
+                check_keys(st, TRIGGER_KEYS)
+                pending_triggers.append(_trigger(st, m, num))
+            elif cmd == "spin":
+                check_keys(st, {"edm", "eta", "particle", "decay", "anomaly"})
+                if st.get("edm") and st.get("eta"):
+                    raise ExprError("spin: give edm= (e*cm) or eta=, not both")
+                sp = {"decay": num(st, "decay", "1") != 0, "line": st.line}
+                if st.get("anomaly"):
+                    sp["anomaly"] = num(st, "anomaly")
+                if st.get("eta"):
+                    sp["eta"] = num(st, "eta")
+                elif st.get("edm"):
+                    part = st.value("particle", "mu+")
+                    if part not in PARTICLE_MASS:
+                        raise ExprError(f"spin particle=: one of {', '.join(PARTICLE_MASS)} (needed to turn edm= into eta)")
+                    sp["edm_ecm"] = num(st, "edm")
+                    sp["eta"] = 4 * PARTICLE_MASS[part] * sp["edm_ecm"] / HBARC_MEV_CM    # d = eta e hbar / (4 m c)
+                    sp["particle"] = part
+                m.spin = sp
+            elif cmd == "tracking":
+                check_keys(st, TRACKING_KEYS)
+                tr = {}
+                for a in st.args:
+                    if a.key == "stepper":
+                        if a.value not in ("dp745", "rk4"):
+                            diag("error", a, "stepper: dp745 (Dormand-Prince 7/4/5) or rk4 (classical Runge-Kutta)"); continue
+                        tr["stepper"] = a.value
+                    elif a.key:
+                        v = num(st, a.key)
+                        if v <= 0:
+                            raise ExprError(f"{a.key} must be > 0")
+                        tr[a.key] = v
+                m.tracking = tr
             elif cmd == "beam":
                 check_keys(st, BEAM_KEYS)
                 if m.beams:
                     diag("error", st, f"only one beam per file (the first is on line {m.beams[0]['line']})"); continue
                 m.beams.append(_beam(st, m, base, num, vec, diag))
+            elif cmd == "trajectories":
+                check_keys(st, {"colors"})
+                m.trajectories = {"colors": trajectory_colors(expr.substitute(st.value("colors", ""), m.params)), "line": st.line}
             elif cmd == "physics":
                 check_keys(st, {"stepmax"})
                 sm = num(st, "stepmax", required=False)
@@ -269,9 +309,12 @@ def compile_text(text, path, params=None, cache=None):
                     raise ExprError("stepmax must be > 0 (mm)")
                 m.physics = {"list": st.positional[0].value if st.positional else "FTFP_BERT", "stepmax": sm, "line": st.line}
             elif cmd == "output":
-                check_keys(st, {"dir", "virtual", "edep"})
-                m.output = {"dir": expr.substitute(st.value("dir", ""), m.params) or None, "line": st.line,
-                            "virtual": num(st, "virtual", "1") != 0, "edep": num(st, "edep", "1") != 0}
+                check_keys(st, {"dir", "virtual", "edep", "trigger", "format"})
+                if st.value("format", "root") not in ("root", "csv"):
+                    raise ExprError("output format: root or csv")
+                m.output = {"dir": expr.substitute(st.value("dir", ""), m.params) or None, "line": st.line, "format": st.value("format", "root"),
+                            "virtual": num(st, "virtual", "1") != 0, "edep": num(st, "edep", "1") != 0,
+                            "trigger": num(st, "trigger", "1") != 0}
             elif cmd == "run":
                 check_keys(st, {"events", "threads", "seed", "tracks"})
                 ev, th, tr = num(st, "events", "1000"), num(st, "threads", "1"), num(st, "tracks", "20")
@@ -297,6 +340,7 @@ def compile_text(text, path, params=None, cache=None):
     for st in overrides:
         if not st.__dict__.get("_used"):
             diag("warning", st.positional[0], f"override '{st.positional[0].value}' matches no imported part")
+    _resolve_triggers(m, pending_triggers)
 
     # materials: every solid needs a known one (precision: no silent vacuum)
     missing = [p for p in m.placements if p.material is None and p.enabled]
@@ -428,7 +472,171 @@ def _shape_solid(shape, st, num, vec, params):
     raise ExprError(f"unknown shape {shape}")
 
 
-BEAM_KEYS = {"file", "first", "last", "scale", "particle", "momentum", "energy", "position", "direction"}
+BEAM_KEYS = {"file", "first", "last", "scale", "particle", "momentum", "energy", "position", "rotation", "direction", "polarization"}
+TRACKING_KEYS = {"stepper", "deltaChord", "deltaOneStep", "deltaIntersection", "epsMin", "epsMax", "minStep", "maxStep"}
+PARTICLE_MASS = {"mu+": 105.6583755, "mu-": 105.6583755, "e+": 0.51099895, "e-": 0.51099895, "proton": 938.27208816}   # MeV
+HBARC_MEV_CM = 1.973269804e-11                                                                                      # hbar c in MeV*cm
+
+
+TRIGGER_KEYS = {"start", "veto", "window", "particle", "vetoParticle"}
+
+
+def trajectory_colors(text):
+    """'mu+:#f08c00,e-:#ff2a2a' (Geant4 particle names; # optional) -> {name: [r, g, b]} (display only)"""
+    out = {}
+    for item in [x.strip() for x in text.split(",") if x.strip()]:
+        name, _, hexv = item.rpartition(":")
+        h = hexv.strip().lstrip("#")
+        if not name or len(h) != 6 or any(c not in "0123456789abcdefABCDEF" for c in h):
+            raise ExprError(f"trajectories colors: '{item}' should be particle:#rrggbb (e.g. mu+:#f08c00)")
+        out[name.strip()] = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    return out
+
+
+def _profile_onset(path):
+    """The earliest time (ns) at which a time profile ('t_min t_max t_step', then 't I' lines; linear
+    between the points, zero outside) can be non-zero; None if it is zero everywhere."""
+    pts = []
+    with open(path) as fh:
+        head = True
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            v = line.split()
+            if not v:
+                continue
+            try:
+                v = [float(x) for x in v]
+            except ValueError:
+                raise ExprError(f"time profile '{os.path.basename(path)}': not a number in '{line.strip()}'") from None
+            if head:
+                head = False
+                continue
+            if len(v) == 2:
+                pts.append(v)
+    for k, (t, i) in enumerate(pts):
+        if i != 0:
+            return pts[k - 1][0] if k > 0 else t
+    return None
+
+
+def _particle_list(text, what):
+    names = [n for n in text.split(",") if n]
+    if not names:
+        raise ExprError(f"{what}: particle names (e.g. mu+ or mu+,e+), 'any' or 'charged'")
+    return names
+
+
+def _trigger(st, m, num):
+    """`trigger NAME start=PARTS [veto=PARTS window=ns] [particle=mu+] [vetoParticle=...]` (parts resolved later)"""
+    if not st.positional:
+        raise ExprError("trigger NAME start=PARTS [veto=PARTS window=ns] [particle=mu+] [vetoParticle=...]")
+    name = st.positional[0].value
+    if any(t["name"] == name for t in m.triggers):
+        raise ExprError(f"trigger name '{name}' is already used")
+    if not st.get("start"):
+        raise ExprError(f"trigger {name}: start= (the parts whose crossing arms it; names or patterns, comma-separated)")
+    t = {"name": name, "line": st.line,
+         "start_patterns": [p for p in expr.substitute(st.value("start"), m.params).split(",") if p],
+         "veto_patterns": [p for p in expr.substitute(st.value("veto", ""), m.params).split(",") if p],
+         "particle": _particle_list(expr.substitute(st.value("particle", "mu+"), m.params), "particle")}
+    t["vetoParticle"] = (_particle_list(expr.substitute(st.value("vetoParticle"), m.params), "vetoParticle")
+                         if st.get("vetoParticle") else list(t["particle"]))
+    if t["veto_patterns"] and not st.get("window"):
+        raise ExprError(f"trigger {name}: veto= needs window= (ns after the trigger time in which a veto counts)")
+    if st.get("vetoParticle") and not t["veto_patterns"]:
+        raise ExprError(f"trigger {name}: vetoParticle= without veto=")
+    t["window"] = num(st, "window", "0")
+    if t["window"] < 0:
+        raise ExprError(f"trigger {name}: window must be >= 0 (ns)")
+    m.triggers.append(t)
+    return t
+
+
+def _resolve_triggers(m, triggers):
+    """Part patterns -> part names (enabled parts only); fields' trigger= -> index; causality."""
+    enabled = [p.id for p in m.placements if p.enabled]
+    def err(line, msg):
+        m.diagnostics.append(Diagnostic("error", line, 1, msg, 200))
+    for t in triggers:
+        for role in ("start", "veto"):
+            names = []
+            for pat in t[role + "_patterns"]:
+                hit = [pid for pid in enabled if pid == pat or fnmatch.fnmatchcase(pid, pat)]
+                if not hit:
+                    err(t["line"], f"trigger {t['name']}: {role}={pat} matches no (enabled) part")
+                names += [h for h in hit if h not in names]
+            t[role] = names
+        both = set(t["start"]) & set(t["veto"])
+        if both:
+            err(t["line"], f"trigger {t['name']}: {', '.join(sorted(both))} is both a start and a veto part")
+    index = {t["name"]: i for i, t in enumerate(m.triggers)}
+    for f in m.fields:
+        if "trigger" not in f:
+            continue
+        if f["trigger"] not in index:
+            err(f["line"], f"field {f['name']}: no trigger named '{f['trigger']}'" + (f" (defined: {', '.join(index)})" if index else ""))
+            continue
+        t = m.triggers[index[f["trigger"]]]
+        f["trigger_index"] = index[f["trigger"]]
+        # the field may only start once the trigger has decided (the end of the veto window)
+        if "time" in f:
+            onset = f.get("time_onset")
+            start = None if onset is None else f["t0"] + onset
+        else:
+            start = f["t0"]
+        if start is not None and start < t["window"]:
+            err(f["line"], f"field {f['name']}: it would start {start:g} ns after the trigger, before the trigger's decision at the end of "
+                           f"its {t['window']:g} ns veto window; increase t0 (the delay after the trigger) to at least "
+                           f"{f['t0'] + t['window'] - start:g} ns")
+
+
+def _field(st, m, base, cmd, num, vec, transform_of, check_keys, diag):
+    """`fieldmap NAME file= ...` or `field NAME uniform B= E= [size=] ...`"""
+    from . import fields
+    pos = st.positional
+    name = pos[0].value if pos else f"field{len(m.fields) + 1}"
+    if any(f["name"] == name for f in m.fields):
+        raise ExprError(f"field name '{name}' is already used")
+    common = {"scale", "position", "rotation", "time", "t0", "trigger"}
+    f = {"name": name, "line": st.line, "scale": num(st, "scale", "1"), "transform": transform_of(st), "t0": num(st, "t0", "0")}
+    if st.get("time"):
+        tp = os.path.normpath(os.path.join(base, expr.substitute(st.value("time"), m.params)))
+        if not os.path.isfile(tp):
+            raise ExprError(f"time profile '{st.value('time')}' not found")
+        f["time"] = tp
+        f["time_onset"] = _profile_onset(tp)
+    if st.get("trigger"):
+        f["trigger"] = expr.substitute(st.value("trigger"), m.params)
+    if cmd == "fieldmap":
+        check_keys(st, common | {"file", "interpolation"})
+        rel = expr.substitute(st.value("file", ""), m.params)
+        if not rel:
+            raise ExprError("fieldmap NAME file=MAP (a grid export, or a folder of z slices)")
+        path = os.path.normpath(os.path.join(base, rel))
+        if not os.path.exists(path):
+            raise ExprError(f"field map '{rel}' not found")
+        interp = expr.substitute(st.value("interpolation", "spline"), m.params)
+        interp = {"cubic": "spline"}.get(interp, interp)
+        if interp not in ("spline", "centripetal", "linear"):
+            raise ExprError("interpolation: spline (uniform Catmull-Rom, exact for quadratic fields; the default), "
+                            "centripetal (centripetal Catmull-Rom) or linear (trilinear)")
+        try:
+            h = fields.read_header(path)
+        except (fields.FieldMapError, OSError) as e:
+            raise ExprError(f"field map '{rel}': {e}") from None
+        f.update(kind="map", file=rel, path=path, interpolation=interp, header=h)
+    else:
+        if len(pos) < 2 or pos[1].value != "uniform":
+            raise ExprError("field NAME uniform B=bx,by,bz (tesla) E=ex,ey,ez (kV/mm) [size=x,y,z position= rotation=]")
+        check_keys(st, common | {"B", "E", "size"})
+        f.update(kind="uniform", B=vec(st, "B", 3, [0.0, 0.0, 0.0]), E=vec(st, "E", 3, [0.0, 0.0, 0.0]))
+        size = vec(st, "size", 3)
+        if size is not None:
+            if min(size) <= 0:
+                raise ExprError("size must be > 0")
+            f["half"] = [s / 2 for s in size]
+    m.fields.append(f)
 
 
 def _beam(st, m, base, num, vec, diag):
@@ -446,10 +654,16 @@ def _beam(st, m, base, num, vec, diag):
         if L == 0:
             raise ExprError("direction must not be zero")
         return {"type": "gun", "particle": st.value("particle"), "momentum": num(st, "momentum", required=False),
-                "energy": num(st, "energy", required=False), "position": pos, "direction": [x / L for x in d], "line": st.line, "n": 1}
+                "energy": num(st, "energy", required=False), "position": pos, "direction": [x / L for x in d], "line": st.line, "n": 1,
+                "polarization": vec(st, "polarization", 3)}
     scale = num(st, "scale", "1")
     first, last = num(st, "first", required=False), num(st, "last", required=False)
+    if st.get("direction"):
+        raise ExprError("direction= is for the particle gun; a beam file is placed with position= and rotation=")
+    rot = st.get("rotation")
+    place = Transform(rotation_matrix(expr.rotation_ops(rot.value, m.params)) if rot else I3, vec(st, "position", 3, [0.0, 0.0, 0.0]))
     b = {"type": "file", "file": f, "path": os.path.normpath(os.path.join(base, f)), "first": None if first is None else int(first),
+         "polarization": vec(st, "polarization", 3), "placement": place,
          "last": None if last is None else int(last), "scale": scale, "line": st.line, "position": None, "direction": None, "n": 0}
     path = b["path"]
     if not os.path.exists(path):
@@ -468,16 +682,16 @@ def _beam(st, m, base, num, vec, diag):
             except ValueError:
                 continue
             if len(v) == 6:
-                pts.append(v)
+                pts.append(list(place.apply([x * pscale for x in v[:3]])) + list(mvec(place.R, v[3:6])))
             if len(pts) >= 200:
                 break
     if pts:
         n = len(pts)
-        c = [sum(p[i] for p in pts) / n * pscale for i in range(3)]
+        c = [sum(p[i] for p in pts) / n for i in range(3)]
         d = [sum(p[i] for p in pts) / n for i in range(3, 6)]
         L = math.sqrt(sum(x * x for x in d)) or 1.0
         b.update(position=c, direction=[x / L for x in d], n=n, mean_momentum=L * scale,
-                 preview_max=[max(abs(p[i]) for p in pts) * pscale for i in range(3)])
+                 preview_max=[max(abs(p[i]) for p in pts) for i in range(3)])
     return b
 
 
@@ -489,9 +703,9 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     if not os.path.exists(path):
         raise ExprError(f"file '{rel}' not found")
     ext = os.path.splitext(path)[1].lower()
-    fmt_ = "step" if ext in (".step", ".stp") else "stl" if ext == ".stl" else None
+    fmt_ = "step" if ext in (".step", ".stp") else "stl" if ext == ".stl" else "gdml" if ext == ".gdml" else None
     if fmt_ is None:
-        raise ExprError("import supports .step/.stp and .stl files")
+        raise ExprError("import supports .step/.stp, .stl and .gdml files")
     iname = st.value("name") or os.path.splitext(os.path.basename(path))[0]
     iname = cad._sanitize(iname)
     if iname in names_seen:
@@ -509,6 +723,8 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     if scale is None:
         raise ExprError("units: mm, cm, m, inch or um (STL files carry no unit)")
     T_imp = transform_of(st)
+    if fmt_ == "gdml":
+        return _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol, angtol, T_imp)
     mtime, size, digest, data, warns, secs = cache.read(path, fmt_, scale)
     pin = st.get("sha")
     pin_ok = None
@@ -557,9 +773,9 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
         if pmode not in MODES:
             diag("error", o["mode"][0], f"mode: one of {', '.join(MODES)}"); pmode = mode
         material = ov("material", default_mat)
-        color = list(sol.color) + [1.0] if sol.color else [0.7, 0.72, 0.76, 1.0]
-        if default_color:
-            color = default_color
+        # colour: an override's, else the import's color=, else the CAD file's, else the material's (display only)
+        dflt = default_color or (list(sol.color) + [1.0] if sol.color else materials.display_color(material, materials.density_of(material, m.materials)))
+        color = dflt
         if "color" in o:
             try:
                 color = color_of(o["color"][1], color)
@@ -635,7 +851,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
             rep["dvol_pct"] = dv
         m.placements.append(Placement(
             id=pid, name=pid.split("/")[-1], kind=rep["type"], group="solids", line=st.line, solid=solid_key, sensitive=sens,
-            transform=G, material=material, color=color, enabled=enabled,
+            transform=G, material=material, color=color, enabled=enabled, default_color=dflt, color_set=bool(default_color) or "color" in o,
             source={"type": "cad", "import": iname, "line": st.line,
                     "override_lines": sorted({ost.line for (_, ost) in o.values()})},
             rep=rep,
@@ -665,6 +881,220 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
         if rep["mode"] == "mesh" and not rep.get("watertight", True):
             m.diagnostics.append(Diagnostic("warning", st.line, 1,
                 f"'{pid}': the mesh is not watertight; Geant4 navigation in it may be unreliable", 200))
+
+
+class _LazySolid:
+    """a GDML solid for CadCache.mesh: its exact B-rep is built only when a mesh is not in the cache"""
+
+    def __init__(self, node, key):
+        self.node, self.shape_key, self._shape = node, "g4", None
+        self.key = key
+
+    @property
+    def shape(self):
+        if self._shape is None:
+            from . import gdml
+            self._shape = gdml.shape(self.node)
+        return self._shape
+
+
+def _overrides_for(pid, overrides, m):
+    o = {}
+    for ost in overrides:
+        pat = expr.substitute(ost.positional[0].value, m.params)
+        if pat == pid or fnmatch.fnmatchcase(pid, pat):
+            ost._used = True
+            for a in ost.args:
+                if a.key:
+                    o[a.key] = (a, ost)
+    return o
+
+
+def _gdml_materials(g, m, iname, line):
+    """GDML materials -> Accelotl materials: Geant4's NIST materials by name; the others defined from their
+    composition (elements by Z, as Geant4's natural isotope mixtures), with density, state, temperature,
+    pressure and mean excitation energy as in the file. -> {file material name: Accelotl name}"""
+    nist = materials.nist()
+    out = {}
+
+    def resolve(fname):
+        if fname in out:
+            return out[fname]
+        d = g.materials.get(fname)
+        if d is None:
+            raise ExprError(f"GDML: unknown material {fname}")
+        name = d["name"]
+        if name in nist:
+            out[fname] = name
+            return name
+        if d["components"]:
+            kinds = {c[2] for c in d["components"]}
+            if len(kinds) > 1:
+                raise ExprError(f"GDML material {name}: mixes atom counts and mass fractions")
+            kind = "elements" if kinds == {"composite"} else "fractions"
+            comps = []
+            for ref, n, _ in d["components"]:
+                if ref in g.elements:
+                    z = g.elements[ref]
+                    if not 1 <= z <= len(materials.ELEMENTS):
+                        raise ExprError(f"GDML material {name}: element with Z = {z}")
+                    comps.append((materials.ELEMENTS[z - 1], int(round(n)) if kind == "elements" else n))
+                elif ref in g.materials and kind == "fractions":
+                    comps.append((resolve(ref), n))
+                else:
+                    raise ExprError(f"GDML material {name}: unknown component {ref}")
+        else:
+            kind, comps = "fractions", [(materials.ELEMENTS[d["Z"] - 1], 1.0)]
+        target = name if name not in m.materials and name not in materials.ELEMENTS else f"{iname}_{name}"
+        mat = {"name": target, "density": d["density"], kind: comps, "state": d["state"], "line": line, "source": f"GDML import {iname}"}
+        for k, v in (("temperature", d["T"]), ("pressure", d["P"]), ("mee", d["mee"])):
+            if v is not None:
+                mat[k] = v
+        m.materials[target] = mat
+        out[fname] = target
+        return target
+    for p in g.placed:
+        resolve(p["material"])
+    return out
+
+
+def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol, angtol, T_imp):
+    """`import FILE.gdml`: every placed volume of the file (below its world volume) becomes a part, in its mother."""
+    from . import gdml
+    for k in ("material", "mode", "units"):
+        if st.get(k):
+            diag("error", st.get(k), f"{k}= does not apply to a GDML import (the file carries its materials and units; "
+                                     "change a material with override PATTERN material=)")
+    mtime, size, digest, g, warns, secs = cache.read(path, "gdml", 1.0)
+    pin = st.get("sha")
+    pin_ok = None
+    if pin:
+        pin_ok = digest.startswith(pin.value.lower())
+        if not pin_ok:
+            diag("error", pin, f"'{rel}' changed since it was pinned (sha {pin.value} -> {digest[:12]}); review the change in the CAD tab")
+    wv = g.volumes[g.world]
+    wsol = g.solids[wv["solid"]]
+    world = {"volume": gdml.clean(g.world), "material": gdml.clean(wv["material"]), "solid": wsol["type"]}
+    if wsol["type"] == "G4Box":
+        world["size"] = [2 * wsol["dx"], 2 * wsol["dy"], 2 * wsol["dz"]]
+    imp = {"id": iname, "file": rel, "abs": path, "format": "gdml", "sha": digest, "pinned": pin.value if pin else None,
+           "pin_ok": pin_ok, "line": st.line, "tol": tol, "angtol": angtol, "mode": "exact", "mtime": mtime, "size": size,
+           "read_seconds": secs, "cad": st.value("cad"), "transform": T_imp.as_dict(), "parts": 0,
+           "ntri": 0, "worst_deviation": 0.0, "tol_misses": 0, "not_watertight": 0, "exact": 0, "max_dvol_pct": 0.0,
+           "max_brep_tolerance": 0.0, "coarse_cad": 0, "world": world, "materials": {}, "solid_types": []}
+    m.imports.append(imp)
+    if "property" in g.notes or "skinsurface" in g.notes or "bordersurface" in g.notes:
+        diag("warning", st, f"'{iname}': the file's optical properties and surfaces are not used (Accelotl does not track optical photons)")
+    try:
+        matmap = _gdml_materials(g, m, iname, st.line)
+    except ExprError as e:
+        diag("error", st, str(e))
+        return
+    imp["materials"] = {gdml.clean(k): v for k, v in matmap.items()}
+    default_color = None
+    try:
+        default_color = color_of(st, None)
+    except ExprError as e:
+        diag("error", st.get("color"), str(e))
+    finals = []                 # per placed volume: (pid, F in the import frame, enabled)
+    types = set()
+    for p in g.placed:
+        pid = iname + "/" + "/".join(p["path"])
+        o = _overrides_for(pid, overrides, m)
+        def ov(key, default=None):
+            return o[key][0].value if key in o else default
+        try:
+            ptol = expr.evaluate(ov("tol"), m.params) if "tol" in o else tol
+            pang = expr.evaluate(ov("angtol"), m.params) if "angtol" in o else angtol
+        except ExprError as e:
+            diag("error", o.get("tol", o.get("angtol"))[0], str(e)); ptol, pang = tol, angtol
+        if "mode" in o:
+            diag("error", o["mode"][0], "mode= does not apply to GDML parts (they are always the file's exact Geant4 solids)")
+        node = g.solids[p["solid"]]
+        types |= gdml.types_used(node)
+        key = gdml.node_key(node)
+        solid_key = f"gdml:{key}:{ptol:g}:{pang:g}"
+        if solid_key not in m.solids:
+            if node["type"] == "G4TessellatedSolid":
+                mesh = gdml.tessellated_mesh(node)
+                mrep, view, shape_fn = {"deviation": 0.0, "tol_met": True, "ntri": mesh.ntri, "watertight": mesh.watertight(),
+                                        "brep_volume": None, "mesh_volume": mesh.volume()}, None, None
+            else:
+                if not cad.ocp_available():
+                    raise CompileError("GDML import needs OpenCASCADE for the display (pip install cadquery-ocp-novtk)")
+                sol = _LazySolid(node, key)
+                mesh, mrep, view = cache.mesh(key, sol, ptol, pang)
+                shape_fn = lambda sol=sol: sol.shape
+            sd = _mesh_solid(view or mesh)
+            sd["display_only"] = True                   # the simulation uses the Geant4 solid itself
+            sd["_mesh_display"] = sd["_mesh"] = mesh     # display, measurement on facets, STL export
+            sd["_g4"] = node
+            sd["_rep"] = mrep
+            if shape_fn:
+                sd["_shape_fn"] = shape_fn
+            m.solids[solid_key] = sd
+        sd = m.solids[solid_key]
+        mrep, mesh = sd["_rep"], sd["_mesh_display"]
+        bl = mesh.bounds()
+        tess = node["type"] == "G4TessellatedSolid"
+        rep = {"mode": "exact", "type": node["type"], "gdml_types": sorted(gdml.types_used(node)),
+               "volume": mrep.get("brep_volume") or mrep.get("mesh_volume"), "bounds_local": bl,
+               "deviation": mrep.get("deviation", 0.0), "tol_met": mrep.get("tol_met", True), "ntri": mrep.get("ntri"),
+               "watertight": mrep.get("watertight", True), "brep_volume": mrep.get("brep_volume"), "mesh_volume": mrep.get("mesh_volume"),
+               "note": ("the facets of the GDML file, simulated and shown as they are" if tess else
+                        "the GDML file's Geant4 solid, simulated as it is; the display mesh is measured against its exact B-rep")}
+        # placement in the import frame: the mother's final placement (with its overrides) and this volume's
+        parent = p["parent"]
+        Fp = finals[parent][1] if parent is not None else Transform()
+        C = Fp @ p["local"]
+        pivot_local = _bounds_centre(bl)
+        pivot = C.apply(pivot_local)
+        F = C
+        offset_txt, rotate_txt = ov("offset"), ov("rotate")
+        try:
+            if offset_txt or rotate_txt:
+                Rr = rotation_matrix(expr.rotation_ops(rotate_txt, m.params)) if rotate_txt else I3
+                off = expr.vector(offset_txt, m.params, 3) if offset_txt else [0.0, 0.0, 0.0]
+                Tc = Transform.translation(pivot)
+                F = Transform.translation(off) @ Tc @ Transform(Rr) @ Tc.inverse() @ C
+        except ExprError as e:
+            diag("error", (o.get("offset") or o.get("rotate"))[0], str(e))
+        enabled = expr.evaluate(ov("enabled"), m.params) != 0 if "enabled" in o else True
+        if parent is not None and not finals[parent][2]:
+            enabled = False                             # a daughter cannot exist without its mother
+        finals.append((pid, F, enabled))
+        sens = ov("sensitive", st.value("sensitive", "none"))
+        if sens not in SENSITIVE:
+            diag("error", o["sensitive"][0] if "sensitive" in o else st.get("sensitive"), f"sensitive: one of {', '.join(SENSITIVE)}"); sens = "none"
+        material = ov("material", matmap[p["material"]])
+        # a GDML file has no colours: show each part in its material's colour (display only)
+        dflt = default_color or materials.display_color(material, materials.density_of(material, m.materials))
+        color = dflt
+        if "color" in o:
+            try:
+                color = color_of(o["color"][1], color)
+            except ExprError as e:
+                diag("error", o["color"][0], str(e))
+        m.placements.append(Placement(
+            id=pid, name=p["name"], kind=node["type"], group="solids", line=st.line, solid=solid_key, sensitive=sens,
+            transform=T_imp @ F, material=material, color=color, enabled=enabled, default_color=dflt, color_set=bool(default_color) or "color" in o,
+            parent=finals[parent][0] if parent is not None else None,
+            local=(Fp.inverse() @ F) if parent is not None else None,
+            source={"type": "cad", "import": iname, "line": st.line, "override_lines": sorted({ost.line for (_, ost) in o.values()})},
+            rep=rep,
+            cad={"import": iname, "path": "/".join(p["path"]), "product": p["volume"], "format": "gdml",
+                 "cad_transform": C.as_dict(), "import_transform": T_imp.as_dict(), "local_frame": Transform().as_dict(),
+                 "pivot": list(pivot), "pivot_global": list(T_imp.apply(pivot)),
+                 "offset": offset_txt, "rotate": rotate_txt, "deviates": bool(offset_txt or rotate_txt),
+                 "mode": "exact", "tol": ptol, "enabled_override": "enabled" in o,
+                 "parent": finals[parent][0] if parent is not None else None}))
+        imp["parts"] += 1
+        imp["exact"] += 1
+        imp["ntri"] += rep.get("ntri") or 0
+        imp["worst_deviation"] = max(imp["worst_deviation"], rep["deviation"] or 0.0)
+        imp["tol_misses"] += 0 if rep["tol_met"] else 1
+        imp["not_watertight"] += 0 if rep["watertight"] else 1
+    imp["solid_types"] = sorted(types)
 
 
 def primitive_measures(s):
@@ -715,10 +1145,23 @@ def _num(x):
 
 def describe(p, m):
     T = p.transform
-    lines = [p.id + (f"   (CAD: {p.cad['product']})" if p.cad else "")]
+    gd = bool(p.cad) and p.cad.get("format") == "gdml"
+    lines = [p.id + (f"   ({'GDML volume' if gd else 'CAD'}: {p.cad['product']})" if p.cad else "")]
     r = p.rep
-    if r["mode"] == "exact":
-        s = m.solids[p.solid]
+    s = m.solids[p.solid]
+    if "_g4" in s:                                   # a GDML solid: simulated as the file's Geant4 solid
+        n = s["_g4"]
+        parts = sorted(set(r.get("gdml_types", [])) - {n["type"]})
+        lines.append(f"exact {n['type']}" + (f" '{n['name']}'" if n.get("name") else "") + " from GDML" + (f" (of {', '.join(parts)})" if parts else "")
+                     + f" · volume {_num(r['volume'])} mm3")
+        if r.get("brep_volume") is not None:
+            lines.append(f"display mesh · {r.get('ntri', 0)} triangles · measured deviation {r.get('deviation', 0):.4f} mm (tol {p.cad['tol']:g})"
+                         + ("" if r.get("tol_met", True) else " · TOLERANCE NOT MET"))
+        else:
+            lines.append(f"facets of the GDML file · {r.get('ntri', 0)} triangles · " + ("watertight" if r.get("watertight") else "NOT watertight"))
+        if p.cad.get("parent"):
+            lines.append(f"inside {p.cad['parent']}")
+    elif r["mode"] == "exact":
         k = s["kind"]
         if k == "box":
             dims = f"{_num(s['width'])} × {_num(s['height'])} × {_num(s['length'])} mm"
@@ -762,6 +1205,28 @@ def _centre(p, m):
     return p.transform.apply(local)
 
 
+def _field_scene(f):
+    """A field for the GUI: its outline (local bounds and global transform) and a description."""
+    out = {"name": f["name"], "kind": f["kind"], "line": f["line"], "scale": f["scale"], "time": bool(f.get("time"))}
+    trig = ([f"trigger {f['trigger']}: on {f['t0']:g} ns after it fires (probe time = time since the trigger)"]
+            if f.get("trigger") else [])
+    if f["kind"] == "map":
+        h = f["header"]
+        G = f["transform"] @ h["transform"]
+        out.update(electric=h["electric"], radial=h["radial"], bounds_local=h["lo"] + h["hi"], rotation=list(G.R), position=list(G.t),
+                   info=[f"field map {f['name']}: {'E' if h['electric'] else 'B'}, {'radial (r, z)' if h['radial'] else '3D'}, {h['files']} file(s)",
+                         f"{f['file']} · grid {' × '.join(str(_num(s)) for s in h['step'])} mm · {f['interpolation']} interpolation",
+                         f"scale {_num(f['scale'])}" + (" · time profile" if f.get("time") else "") + f" · line {f['line']}"] + trig)
+    else:
+        out.update(electric=any(f["E"]), B=f["B"], E=f["E"], rotation=list(f["transform"].R), position=list(f["transform"].t),
+                   info=[f"uniform field {f['name']}: B ({', '.join(str(_num(x)) for x in f['B'])}) T, E ({', '.join(str(_num(x)) for x in f['E'])}) kV/mm",
+                         ("inside a box " + " × ".join(str(_num(2 * h)) for h in f["half"]) + " mm") if f.get("half") else "everywhere",
+                         f"line {f['line']}"] + trig)
+        if f.get("half"):
+            out["bounds_local"] = [-h for h in f["half"]] + list(f["half"])
+    return out
+
+
 def scene(m, title, path):
     """The JSON the GUI draws (an extension of the reference viewer's SCENE format)."""
     placements = []
@@ -771,6 +1236,8 @@ def scene(m, title, path):
             "id": p.id, "name": p.name, "element": p.id, "kind": p.kind, "group": p.group, "line": p.line,
             "position": list(T.t), "rotation": list(T.R), "rotation_str": rotation_string(T.R, 9),
             "solid": p.solid, "color": [float(c) for c in p.color], "material": p.material, "enabled": p.enabled,
+            "material_color": materials.display_color(p.material, materials.density_of(p.material, m.materials)),
+            "default_color": [float(c) for c in getattr(p, "default_color", p.color)], "color_set": getattr(p, "color_set", False),
             "kill": 0, "info": describe(p, m), "source": p.source, "rep": {k: v for k, v in p.rep.items() if not k.startswith("_")},
             "cad": p.cad, "material_error": getattr(p, "material_error", False), "sensitive": getattr(p, "sensitive", "none")})
     solids = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in m.solids.items()}
@@ -781,6 +1248,9 @@ def scene(m, title, path):
         if b["type"] == "file":
             info = ["beam (file)", f"file {b['file']}", f"preview of the first {b['n']} particles: mean ({', '.join(str(_num(x)) for x in b['position'])}) mm, "
                     f"mean |p| {_num(b['mean_momentum'])} MeV/c", f"line {b['line']}"]
+            if b["placement"].R != I3 or any(b["placement"].t):
+                info.insert(2, f"placed at ({', '.join(str(_num(x)) for x in b['placement'].t)}) mm"
+                               + (f", rotation {rotation_string(b['placement'].R)}" if b["placement"].R != I3 else ""))
         else:
             what = f"p {_num(b['momentum'])} MeV/c" if b.get("momentum") is not None else f"Ekin {_num(b['energy'])} MeV"
             info = [f"beam (gun): {b['particle']}", f"{what} from ({', '.join(str(_num(x)) for x in b['position'])}) mm", f"line {b['line']}"]
@@ -791,7 +1261,7 @@ def scene(m, title, path):
         "ignored": {}, "zplane_half_mm": 70.0, "beam_arrow_mm": 60.0, "marker_mm": 30.0,
         "imports": [{k: v for k, v in i.items() if k != "abs"} for i in m.imports],
         "materials": {k: {kk: vv for kk, vv in v.items()} for k, v in m.materials.items()},
-        "world": m.world, "beam": [{k: v for k, v in b.items() if k != "path"} for b in m.beams], "fieldmaps": [{"name": f["name"], "file": f["file"], "line": f["line"]} for f in m.fieldmaps],
+        "world": m.world, "beam": [{k: (v.as_dict() if isinstance(v, Transform) else v) for k, v in b.items() if k != "path"} for b in m.beams], "fields": [_field_scene(f) for f in m.fields], "trajectories": {"colors": (m.trajectories or {}).get("colors", {})}, "spin": m.spin,
         "physics": m.physics, "run": m.run, "output": m.output,
         "diagnostics": [d.as_dict() for d in m.diagnostics],
     }

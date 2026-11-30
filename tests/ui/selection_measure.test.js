@@ -60,7 +60,12 @@ const errors = [];
     step("Shift+click selects the range from the anchor", S.sel.size === 5 && order.slice(5, 10).every(id => S.sel.has(id)), `${S.sel.size} selected: rows 5..9`);
     click(row(order[7]), { ctrlKey: true });
     step("Ctrl+click toggles one off", S.sel.size === 4 && !S.sel.has(order[7]));
-    step("panel shows the multi-selection", $("selName").textContent === "4 parts" && !$("selMulti").hidden, $("selMaterial").textContent);
+    step("the panel no longer shows the properties", $("selBox").hidden && $("ctx").hidden);
+    row(order[5]).dispatchEvent(new w.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 400, clientY: 300 }));
+    step("right-click on a selected row: the menu shows the multi-selection", !$("ctx").hidden && !$("selBox").hidden && $("selName").textContent === "4 parts" && !$("selMulti").hidden && S.sel.size === 4,
+         $("selMaterial").textContent);
+    w.document.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    step("Esc closes the menu", $("ctx").hidden && S.sel.size === 4);
     // ---- select all, hide/show selected
     $("selAll").checked = true; $("selAll").dispatchEvent(new w.Event("change"));
     step("select-all box selects every part", S.sel.size === order.length && $("selCount").textContent === `${order.length} selected`);

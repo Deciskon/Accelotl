@@ -37,11 +37,22 @@ const errors = [], logs = [];
     await until(() => $("loading").hidden, 120000);
     const rows = w.document.querySelectorAll("#list .it");
     step("scene loaded and built", rows.length > 0, `${rows.length} list rows; status: ${$("status").textContent}`);
+    // colour by material (display only): the (red) aluminium pipe turns aluminium-grey, and back
+    { const D = w.ACCELOTL_DEBUG, it = () => D.V.items.get("pipe"), own = it().mesh.material.color.getHexString();
+      $("byMaterial").click();
+      const c = it().mesh.material.color, al = Math.abs(c.r - 0.78) < 0.01 && Math.abs(c.g - 0.80) < 0.01 && Math.abs(c.b - 0.84) < 0.01;
+      $("byMaterial").click();
+      step("colour by material toggles", al && it().mesh.material.color.getHexString() === own, `${own} -> ${c.getHexString()} -> ${it().mesh.material.color.getHexString()}`); }
     // select the plate from the list (single click is delayed by the double-click window)
     const plateRow = [...rows].find(r => r.title === "plate");
     plateRow.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
     await sleep(400);
-    step("select from the list", !$("selBox").hidden && $("selName").textContent === "plate", `material button: ${$("selMaterial").textContent}`);
+    const Dd = w.ACCELOTL_DEBUG;
+    step("select from the list (the panel shows no properties)", Dd.S.sel.has("plate") && Dd.S.sel.size === 1 && $("selBox").hidden);
+    // its properties come with its right-click menu
+    plateRow.dispatchEvent(new w.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 420, clientY: 260 }));
+    step("right-click: the part's menu with its properties", !$("ctx").hidden && !$("selBox").hidden && $("selName").textContent === "plate" && $("selHex").value.startsWith("#"),
+         `material ${$("selMaterial").textContent} · colour ${$("selHex").value}`);
     // Ctrl+Shift+Click on the list row opens the material picker
     plateRow.dispatchEvent(new w.MouseEvent("click", { bubbles: true, ctrlKey: true, shiftKey: true, clientX: 300, clientY: 300 }));
     await until(() => !$("picker").hidden);
@@ -51,9 +62,19 @@ const errors = [], logs = [];
     await sleep(50);
     step("material change is pending, banner shown", !$("banner").hidden && $("bannerText").textContent.startsWith("1 change"), $("bannerText").textContent);
     // move via the position field (Enter)
+    // colour by hex code: shown at once, a pending change of the code
+    $("selHex").value = "#ff8800"; $("selHex").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter" }));
+    await sleep(50);
+    step("colour by hex: shown and pending", Dd.V.items.get("plate").mesh.material.color.getHexString() === "ff8800" && $("bannerText").textContent.startsWith("2 changes"), $("bannerText").textContent);
+    // and from the palette (Qt's basic colours), which replaces it
+    $("selColorBtn").click();
+    step("the colour popup: 48 basic colours, spectrum, hex", !$("colorPop").hidden && $("cpGrid").children.length === 48 && $("cpNative").type === "color");
+    $("cpGrid").querySelector('[data-hex="#00aaff"]').click();
+    await sleep(50);
+    step("palette colour replaces the hex one", Dd.V.items.get("plate").mesh.material.color.getHexString() === "00aaff" && $("colorPop").hidden && $("bannerText").textContent.startsWith("2 changes"));
     $("selPos").value = "0,5,250"; $("selPos").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter" }));
     await sleep(50);
-    step("second pending change", $("bannerText").textContent.startsWith("2 changes"));
+    step("third pending change", $("bannerText").textContent.startsWith("3 changes"));
     // review: code tab, after view, highlighted lines
     $("bannerReview").click();
     await until(() => !$("diffView").hidden && $("diffView").querySelectorAll(".l.new").length > 0);
@@ -63,16 +84,20 @@ const errors = [], logs = [];
     await until(() => $("diffView").querySelectorAll(".l.old").length > 0);
     step("Before view marks the old lines", true, JSON.stringify([...$("diffView").querySelectorAll(".l.old .tx")].map(e => e.textContent)));
     step("editor is read-only while changes are pending", $("code").readOnly === true && !$("reviewPrompt").hidden);
-    // one by one: keep the first (material), drop the second (position)
+    // one by one: keep the material and the colour, drop the position
     $("reviewOne").click();
     await until(() => !$("reviewModal").hidden);
-    step("review modal step 1", $("rvTitle").textContent === "change 1 of 2", $("rvLabel").textContent);
+    step("review modal step 1", $("rvTitle").textContent === "change 1 of 3", $("rvLabel").textContent);
     $("rvKeep").click(); await sleep(20);
-    step("review modal step 2", $("rvTitle").textContent === "change 2 of 2", $("rvLabel").textContent);
+    step("review modal step 2", $("rvTitle").textContent === "change 2 of 3", $("rvLabel").textContent);
+    $("rvKeep").click(); await sleep(20);
     $("rvDrop").click();
     await until(() => $("banner").hidden, 30000);
     const text = $("code").value;
-    step("only the kept change was written", /part plate .*material=G4_STAINLESS-STEEL/.test(text) && /position=0,0,\$L\*2\.5/.test(text), text.split("\n").find(l => l.startsWith("part plate")));
+    step("only the kept changes were written, the colour in the code", /part plate .*material=G4_STAINLESS-STEEL/.test(text) && /part plate .*color="#00aaff"/.test(text) && /position=0,0,\$L\*2\.5/.test(text),
+         text.split("\n").find(l => l.startsWith("part plate")));
+    await sleep(300);
+    step("the kept colour shows after reloading the scene", Dd.V.items.get("plate").mesh.material.color.getHexString() === "00aaff");
     // code edit -> live compile -> diagnostics
     $("code").value = text.replace("part plate box", "part plate boxx"); $("code").dispatchEvent(new w.Event("input"));
     await until(() => $("diags").textContent.includes("unknown shape"), 20000);

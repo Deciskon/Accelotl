@@ -2,7 +2,7 @@
 
 A CAD-aware jacket around Geant4. One text file (`.acc`) describes an experiment: CAD imports (STEP/STL), primitive solids, materials, beam, detectors and run settings. A desktop-style GUI shows the geometry in 3D: select, hide, isolate, section, measure on the exact CAD geometry, move and rotate parts, assign materials. Every GUI change becomes a **reviewed edit of the text**, shown Before/After with the changed lines highlighted and kept as a whole or one change at a time. A generic Geant4 program (`accrun`) then simulates exactly the geometry the GUI shows, so CAD model and simulation cannot silently drift apart.
 
-Status: CAD round trip, reviewed GUI editing and the Geant4 runner work. Electromagnetic field maps and spin tracking are next.
+Status: CAD round trip, reviewed GUI editing, the Geant4 runner, electromagnetic field maps (3D and radial, B and E, pulsed), per-event triggers (fields switched on by a detector hit, with a veto) and spin tracking with an optional EDM term work. Groups moving from an existing Geant4 application can import its geometry as GDML (optional; it is simulated exactly as the application builds it).
 
 ## Install
 
@@ -47,13 +47,18 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
     - the eye icon and double-click hide and show parts (view only).
   - **Material:** Ctrl+Shift+Click opens the picker (Geant4's NIST materials plus your own) for the whole selection.
   - **Move/rotate:** **G**/**R** move the selection as a group (snapping relative to the start), or type values in the panel.
-  - **Section view:** right-click.
+  - **Right-click a part** (in the view or the list) for its menu: material, colour, placement (position/rotation, or offset/rotate for CAD parts), geometry mode, include in the simulation, view opacity, move/rotate, hide, isolate. On empty space: the section view.
+  - **Colours:** pick one from the palette (Qt's basic colours, as in Geant4's Qt GUI), a spectrum or a hex code. It becomes a reviewed edit (`color="#rrggbb"` on the part or its `override`), so the model reopens in the same colours. Without one, a part has its CAD file's colour, else its material's.
+  - **Section view:** right-click on empty space.
+  - **The panel** can be resized by dragging its edge.
+  - **By material** colours every part by its material (gases faint), to check material assignments at a glance. Colours are display only.
   - **Measure** (toolbar or **M**): *distance*, *angle*, *face angle* (plane normals, cylinder axes) and *dimensions* (extents, volume, mass).
     - Clicks are resolved on the **exact CAD geometry** by OpenCASCADE, not on the triangles.
     - **Shift+click** snaps to the centre of a circular edge or the axis of a cylinder/cone.
   - **Geant4:**
-    - *Run* simulates the saved file and draws the tracks of the first events.
+    - *Run* simulates the saved file and draws the trajectories of the first events (`run tracks=N`), in front of the geometry and coloured by charge as in Geant4 (positive blue, negative red, neutral green). The particle list beside them works like the parts list: the eye hides a particle, Ctrl+click shows only it, right-click sets its colour (kept in the code as `trajectories colors=`); one event at a time on request. A later geometry check keeps them.
     - *Check geometry* lists every pair of overlapping volumes with its depth. Click one to isolate the pair, with the deepest point marked.
+  - **Fields:** field maps and field regions are outlined in the view and listed in the panel. The *field* measure mode gives the field at a clicked or typed point and time, and *field along this line* plots it along any measured distance (copyable as CSV). The values come from the runner's own code.
 - **Code** — the `.acc` source with live checking. Changes made in the 3D view appear as **Before / After** sub-tabs with the changed lines in magenta, plus *Keep all / Review one by one / Discard all*. Nothing is written to the file before that.
 - **CAD** — every import's measured accuracy (deviation, volume difference, watertightness, and the CAD file's own tolerance). It also offers *Open in CAD*, *Pin this version*, detection of CAD files changed on disk with a part-by-part change report, and exports of the geometry as simulated (STEP or STL).
 
