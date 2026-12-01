@@ -103,7 +103,8 @@
   // the scene from the server: merge solids (content-addressed keys), rebuild the meshes, re-apply previews
   function loadScene(sc) {
     for (const k of Object.keys(sc.solids || {})) S.solids[k] = sc.solids[k];
-    const keep = new Set(sc.solid_keys || Object.keys(sc.solids || {}));
+    const keep = new Set([...(sc.solid_keys || Object.keys(sc.solids || {})),                     // and those pending previews use
+                          ...[...E.ghosts.values()].map(g => g.placement.solid), ...[...E.shapes.values()].map(c => c.key)]);
     for (const k of Object.keys(S.solids)) if (!keep.has(k)) {
       delete S.solids[k];
       const g = V.geomCache[k]; if (g) { g.geometry.dispose(); if (g.edges) g.edges.dispose(); delete V.geomCache[k]; }
@@ -129,7 +130,7 @@
     V.items = new Map(V.built.items.filter(it => it.p.id !== undefined).map(it => [it.p.id, it]));
     for (const it of V.built.items) if (it.mesh.geometry && !it.marker && !it.mesh.geometry.boundingBox) it.mesh.geometry.computeBoundingBox();
     for (const op of S.pending) if (op.op === "move" && V.items.has(op.target)) setItemMatrix(V.items.get(op.target), matrixOf(op.rotation, op.position));
-    E.built = null; rebuildGhosts(); refreshPreviews();
+    E.built = null; rebuildGhosts(); refreshPreviews(); refreshShapes();
     attachSection();
     for (const id of [...S.sel]) if (!V.items.has(id)) S.sel.delete(id);
     if (S.primary && !V.items.has(S.primary)) S.primary = S.sel.size ? [...S.sel].pop() : null;
@@ -678,7 +679,7 @@
   // ============================================================ edit mode: drag, mates, new parts, files, undo
   // Every action is a pending edit (reviewed in the Code tab before it is written), so undo/redo work on the list
   // of pending edits. New parts are shown as previews ("ghosts", built by the server from the edit) until kept.
-  const E = { on: false, tool: "drag", cand: null, drag: null, mate: null, undo: [], redo: [], ghosts: new Map(), built: null, group: null, justDragged: false, axis: null, drop: null };
+  const E = { on: false, tool: "drag", cand: null, drag: null, mate: null, undo: [], redo: [], ghosts: new Map(), built: null, group: null, justDragged: false, axis: null, drop: null, shapes: new Map() };
   const GHOST_OPS = ["add_part", "duplicate_part"];
   const snapshot = () => JSON.parse(JSON.stringify(S.pending));
   function pushHistory() { E.undo.push(snapshot()); if (E.undo.length > 300) E.undo.shift(); E.redo = []; updateEditButtons(); }
@@ -686,7 +687,7 @@
   function updateEditButtons() { $("editUndo").disabled = !E.undo.length; $("editRedo").disabled = !E.redo.length; }
   function undo() { if (!E.undo.length) { toast("nothing to undo"); return; } E.redo.push(snapshot()); S.pending = E.undo.pop(); afterHistory(); }
   function redo() { if (!E.redo.length) { toast("nothing to redo"); return; } E.undo.push(snapshot()); S.pending = E.redo.pop(); afterHistory(); }
-  function afterHistory() { S.proposal = null; refreshPreviews(); syncGhosts(); updatePendingUI(); recolor(); applyVisibility(); showSelected(); updateEditButtons(); }
+  function afterHistory() { S.proposal = null; refreshPreviews(); syncGhosts(); refreshShapes(); updatePendingUI(); recolor(); applyVisibility(); showSelected(); updateEditButtons(); }
   // every part where its pending edits (or the file) put it
   function refreshPreviews() {
     for (const it of V.items.values()) {
@@ -697,6 +698,69 @@
     for (const [name, g] of E.ghosts) { const op = ghostOp(name), it = V.items.get(name); if (op && it && op.position) setItemMatrix(it, matrixOf(op.rotation || g.placement.rotation, op.position)); }
   }
   const ghostOp = name => S.pending.find(o => GHOST_OPS.includes(o.op) && o.name === name);
+  // ---- the size of a part statement (its shape's parameters): edits previewed at once with the server's solid
+  const SHAPE_FIELDS = {
+    box: [["size", "x,y,z (mm)", ""]], tubs: [["rIn", "mm", "0"], ["rOut", "mm", ""], ["length", "mm", ""], ["phi0", "deg", "0"], ["dphi", "deg", "360"]],
+    cons: [["rIn1", "mm", "0"], ["rOut1", "mm", ""], ["rIn2", "mm", "0"], ["rOut2", "mm", ""], ["length", "mm", ""], ["phi0", "deg", "0"], ["dphi", "deg", "360"]],
+    sphere: [["rIn", "mm", "0"], ["rOut", "mm", ""], ["phi0", "deg", "0"], ["dphi", "deg", "360"], ["theta0", "deg", "0"], ["dtheta", "deg", "180"]],
+    polycone: [["z", "mm, one per plane", ""], ["rIn", "mm, one per plane", ""], ["rOut", "mm, one per plane", ""], ["phi0", "deg", "0"], ["dphi", "deg", "360"]],
+  };
+  const SHAPE_KEYS = new Set(Object.values(SHAPE_FIELDS).flat().map(f => f[0]));
+  function renderShapeFields(p) {
+    const box = $("selShape"), fields = SHAPE_FIELDS[p.kind];
+    if (!fields || !p.source || p.source.type !== "statement") { box.innerHTML = ""; return; }
+    const a = p.source.args || {};
+    box.innerHTML = fields.map(([k, unit, dflt]) => `<div class="field" style="margin-top:5px"><span>${k}</span><input type="text" data-shape-key="${k}" data-required="${dflt === "" ? 1 : 0}" spellcheck="false"
+      placeholder="${dflt === "" ? unit : dflt + " (default)"}" title="${k} (${unit}); Enter applies${dflt === "" ? "" : "; empty: the default"}"></div>`).join("");
+    for (const inp of box.querySelectorAll("input")) {
+      const v = pendingValue(p.id, inp.dataset.shapeKey);
+      inp.value = v === undefined ? (a[inp.dataset.shapeKey] || "") : (v === null ? "" : v);
+      inp.classList.toggle("pending", v !== undefined);
+    }
+  }
+  $("selShape").addEventListener("keydown", e => {
+    const inp = e.target.closest("input[data-shape-key]"); if (!inp || e.key !== "Enter") return;
+    e.preventDefault();
+    const it = single(); if (!it || it.ghost) return;
+    const k = inp.dataset.shapeKey, v = inp.value.trim();
+    if (!v && inp.dataset.required === "1") { toast(`${k} is needed`, true); return; }
+    queueOp(v ? { op: "set", target: it.p.id, key: k, value: v, label: `${it.p.id}: ${k} → ${v}` } : { op: "unset", target: it.p.id, key: k, label: `${it.p.id}: ${k} back to its default` });
+    refreshShapes();
+  });
+  const shapeOps = id => S.pending.filter(o => (o.op === "set" || o.op === "unset") && o.target === id && SHAPE_KEYS.has(o.key));
+  async function refreshShapes() {
+    for (const it of [...V.items.values()]) {
+      if (it.ghost || it.marker || !it.p.source || it.p.source.type !== "statement") continue;
+      const ops = shapeOps(it.p.id);
+      let key = it.p.solid;
+      if (ops.length) {
+        const sig = JSON.stringify(ops);
+        let c = E.shapes.get(it.p.id);
+        if (!c || c.sig !== sig) {
+          try {
+            const r = await api("/api/preview-part", { text: S.saved, ops, name: it.p.id });
+            Object.assign(S.solids, r.solids);
+            c = { sig, key: r.placement.solid }; E.shapes.set(it.p.id, c);
+            if (!V.geomCache[c.key]) {      // the geometry of the new solid (the viewer's cache, by solid key)
+              const b = G4BL.build(Object.assign({}, S.scene, { placements: [r.placement], solids: S.solids, beams: [], fields: [] }), THREE, { colors: colors(), cache: V.geomCache });
+              for (const x of b.items) { if (x.mesh && x.mesh.material) x.mesh.material.dispose(); if (x.edges) x.edges.material.dispose(); }
+            }
+          } catch (err) {
+            toast(`${it.p.id}: ${err.message}`, true);
+            S.pending = S.pending.filter(o => !ops.includes(o)); updatePendingUI(); showSelected();
+            continue;
+          }
+        }
+        key = c.key;
+      } else E.shapes.delete(it.p.id);
+      const g = V.geomCache[key];
+      if (g && it.mesh.geometry !== g.geometry) {
+        it.mesh.geometry = g.geometry; if (it.edges) it.edges.geometry = g.edges;
+        if (!g.geometry.boundingBox) g.geometry.computeBoundingBox();
+        V.sectionStale = true;
+      }
+    }
+  }
   const pendingRemoved = id => S.pending.some(o => o.op === "remove_part" && o.target === id);
   // previews of the parts that pending edits add: the server builds each from its edit (exactly as keeping would)
   async function syncGhosts() {
@@ -986,9 +1050,24 @@
     $("dropAs").innerHTML = `<option value="">a new import</option>` + r.same_format_imports.map(id => `<option value="${esc(id)}">a new version of the import ${esc(id)}</option>`).join("");
     $("dropName").value = r.name; $("dropMat").textContent = "choose…"; $("dropUnits").value = "mm";
     $("dropMatRow").hidden = r.format === "gdml"; $("dropUnitsRow").hidden = r.format !== "stl";
-    $("dropNew").hidden = false; $("dropModal").hidden = false;
+    $("dropNew").hidden = false; $("dropReport").innerHTML = ""; $("dropModal").hidden = false;
   }
-  $("dropAs").addEventListener("change", () => { $("dropNew").hidden = !!$("dropAs").value; });
+  $("dropAs").addEventListener("change", async () => {
+    const target = $("dropAs").value, d = E.drop, rep = $("dropReport");
+    $("dropNew").hidden = !!target; rep.innerHTML = "";
+    if (!target || !d) return;
+    rep.textContent = `comparing with the import ${target} as it is now (parts that are new or changed are meshed first)…`;
+    try {
+      const r = await api("/api/cad-preview", { import: target, file: d.file.path });
+      if (E.drop !== d || $("dropAs").value !== target) return;
+      const n = k => r.rows.filter(x => x.change === k).length;
+      rep.innerHTML = (r.errors.length ? `<b class="bad">${r.errors.map(esc).join("<br>")}</b><br>` : "") + (r.rows.length
+        ? `${r.parts} parts; ${r.rows.length} differ from the version in use: ${n("changed")} changed or moved, ${n("added")} added, ${n("removed")} removed.` +
+          `<table><tr><th>part</th><th>change</th><th>moved</th><th>rotated</th><th>volume</th></tr>` + r.rows.slice(0, 300).map(x =>
+          `<tr><td>${esc(x.id)}</td><td>${x.change}</td><td class="num">${x.moved_mm !== undefined ? x.moved_mm.toFixed(4) + " mm" : ""}</td><td>${x.rotated ? "yes" : ""}</td><td class="num">${x.dvol_pct !== undefined ? x.dvol_pct.toFixed(4) + " %" : ""}</td></tr>`).join("") + "</table>"
+        : `${r.parts} parts: the geometry is identical to the version in use.`);
+    } catch (err) { rep.textContent = err.message; }
+  });
   $("dropMat").addEventListener("click", e => openPickerFor("material of the imported parts", e.clientX, e.clientY, m => { E.drop.material = m; $("dropMat").textContent = m; }));
   $("dropCancel").addEventListener("click", () => { $("dropModal").hidden = true; E.drop = null; });
   $("dropOk").addEventListener("click", () => {
@@ -1055,13 +1134,13 @@
     const total = S.pending.length;
     try {
       const res = await api("/api/accept", { text: S.saved, ops: S.pending, keep, base_mtime: S.mtime, have: Object.keys(S.solids) });
-      S.text = S.saved = res.text; S.mtime = res.mtime; S.pending = []; S.proposal = null; S.dirty = false; clearHistory(); E.ghosts.clear(); endMate();
+      S.text = S.saved = res.text; S.mtime = res.mtime; S.pending = []; S.proposal = null; S.dirty = false; clearHistory(); E.ghosts.clear(); E.shapes.clear(); endMate();
       setCodeView("editor"); $("code").value = S.text;
       loadScene(res.scene); updateSaveBtn();
       toast(keep.length ? `${keep.length} of ${total} change${total === 1 ? "" : "s"} written to the file` : "all changes discarded");
     } catch (e) { toast(e.message, true); }
   }
-  function discardAll() { S.pending = []; S.proposal = null; clearHistory(); E.ghosts.clear(); endMate(); setCodeView("editor"); loadScene(S.scene); toast("changes from the 3D view discarded"); }
+  function discardAll() { S.pending = []; S.proposal = null; clearHistory(); E.ghosts.clear(); E.shapes.clear(); endMate(); setCodeView("editor"); loadScene(S.scene); toast("changes from the 3D view discarded"); }
   $("keepAll").addEventListener("click", async () => { const p = await ensureProposal(); if (p) acceptChanges(p.changes.map(c => c.id)); });
   $("discardAll").addEventListener("click", discardAll);
   $("reviewOne").addEventListener("click", async () => { const p = await ensureProposal(); if (!p) return; S.review = { i: 0, keep: new Map() }; showReviewStep(); });
@@ -1215,6 +1294,7 @@
       $("selMode").classList.toggle("pending", pendingValue(p.id, "mode") !== undefined);
     }
     $("selEnabled").checked = effective(p, "enabled");
+    renderShapeFields(p);
     showStep(its);
     $("resetCad").hidden = !(p.cad && (p.cad.deviates || moveOp));
     const own = S.opacity.has(p.id), a = own ? S.opacity.get(p.id) : p.color[3];

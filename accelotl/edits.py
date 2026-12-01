@@ -204,6 +204,8 @@ def apply_op(text, op, scene_index, params):
         if st is None:
             raise EditError(f"import '{op['target']}' not found")
         a = st.positional[0]
+        if st.get("name") is None:             # the import's name came from the old file name: keep it (and its parts' names)
+            text = set_value(text, st, "name", op["target"])
         return text[:a.vstart] + syntax.quote(op["value"]) + text[a.vend:], \
             op.get("label") or f"{op['target']}: new CAD file {a.value} → {op['value']}"
     if kind == "set_import":

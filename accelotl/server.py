@@ -435,18 +435,27 @@ def make_handler(app):
                         app.job["stopped"] = True
                         p.terminate()
                     return self._send(200, job_status(app))
+                if u == "/api/cad-preview":   # {import, file}: what a new version of a CAD file changes, part by part
+                    text, _ = app.read()
+                    m0, sc0 = app.compile(text)
+                    op = {"op": "import_file", "target": req["import"], "value": req["file"]}
+                    after, _ = edits.apply_ops(text, [op], {p["id"]: p for p in sc0["placements"]}, m0.params)
+                    m1, sc1 = app.compile(after)
+                    imp = next((i for i in m1.imports if i["id"] == req["import"]), None)
+                    return self._send(200, {"rows": cad_report(m0, m1, req["import"]), "parts": imp["parts"] if imp else 0,
+                                            "errors": [d.message for d in m1.diagnostics if d.severity == "error"][:5]})
                 if u == "/api/mate":          # {moving, target: features, gap, flip} -> the rigid motion of the moving part
                     from . import mates
                     try:
                         return self._send(200, mates.solve(req["moving"], req["target"], float(req.get("gap") or 0), bool(req.get("flip"))))
                     except ValueError as e:
                         return self._err(400, str(e))
-                if u == "/api/preview-part":  # {text, op: add_part} -> the new part as the scene will show it (or why not)
+                if u == "/api/preview-part":  # {text, op} (a new part) or {text, ops, name} (a resized part) -> as the scene will show it
                     m0, sc0 = app.compile(req["text"])
                     idx = {p["id"]: p for p in sc0["placements"]}
-                    after, _ = edits.apply_ops(req["text"], [req["op"]], idx, m0.params)
+                    after, _ = edits.apply_ops(req["text"], req.get("ops") or [req["op"]], idx, m0.params)
                     m, sc = app.compile(after)
-                    name = req["op"]["name"]
+                    name = req.get("name") or req["op"]["name"]
                     pl = next((p for p in sc["placements"] if p["id"] == name), None)
                     errs = [d.message for d in m.diagnostics if d.severity == "error" and (pl is None or d.line == pl["line"])]
                     if pl is None or errs:

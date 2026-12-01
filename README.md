@@ -52,7 +52,8 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
     - **mate**, as in CAD, on the exact geometry: click a feature of the part to move, then the feature to put it against. A planar face, a cylinder or cone axis, or with **Shift** a circular edge or a vertex. Plane–plane is *flush* (with a gap; *flip* makes them aligned), axis–axis *concentric* (two circular edges also share their centre), point–point *coincident*, and a point on a plane or an axis. The part moves only as far as the mate requires, computed in double precision; a selected group moves together;
     - **add parts**: drag a box, tube, cone, sphere or virtual detector from the palette onto a face (it sits on the face) or into the view; you choose its material first (no silent vacuum). It is previewed until kept;
     - **Ctrl+D** duplicates parts, **Delete** removes them (CAD parts are excluded from the simulation instead);
-    - **drop a STEP, STL or GDML file** onto the view. It is saved into `imports/` next to the `.acc` file (never over a file) and becomes a new import or a new version of an existing one;
+    - **drop a STEP, STL or GDML file** onto the view. It is saved into `imports/` next to the `.acc` file (never over a file) and becomes a new import or a new version of an existing one. For a new version, the part-by-part change report (moved, changed, added, removed) comes first;
+    - **resize** a primitive in its right-click menu (box size, tube and cone radii and length, sphere radii, angles; expressions allowed): shown at once, kept like every edit;
     - **Ctrl+Z** / **Ctrl+Shift+Z** undo and redo.
 
     Every edit is a pending change, reviewed in the Code tab before it is written.

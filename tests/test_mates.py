@@ -195,6 +195,8 @@ class EditOps(unittest.TestCase):
         self.assertTrue(t3.index("import n.stl") > t3.index("override o/x*"))            # after the last import's overrides
         t4 = self.ops([{"op": "import_file", "target": "o", "value": "imports/other v2.step"}], t2)
         self.assertIn('import "imports/other v2.step" name=o material=G4_Al', t4)
+        t5 = self.ops([{"op": "import_file", "target": "other", "value": "imports/other-2.step"}], t + "import cad/other.step material=G4_Al\n")
+        self.assertIn("import imports/other-2.step material=G4_Al name=other", t5)        # keeps its name (and its parts')
 
 
 if __name__ == "__main__":

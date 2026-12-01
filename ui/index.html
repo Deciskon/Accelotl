@@ -148,6 +148,7 @@
             <div id="selPrim">
               <div class="field"><span>position</span><input type="text" id="selPos" spellcheck="false" title="x,y,z in mm (expressions and $parameters allowed); Enter applies"></div>
               <div class="field" style="margin-top:5px"><span>rotation</span><input type="text" id="selRot" spellcheck="false" title="X(a),Y(b),Z(c) in degrees; Enter applies"></div>
+              <div id="selShape"></div>
             </div>
             <div id="selCad">
               <div class="field"><span>offset</span><input type="text" id="selOffset" spellcheck="false" title="dx,dy,dz in mm from the CAD placement; Enter applies"></div>
@@ -255,6 +256,7 @@
     <div class="label" id="dropTitle"></div>
     <p class="v" id="dropText"></p>
     <div class="field"><span>use it as</span><select id="dropAs"></select></div>
+    <div class="v" id="dropReport" style="margin-top:8px;max-height:30vh;overflow:auto"></div>
     <div id="dropNew">
       <div class="field" style="margin-top:6px"><span>name</span><input type="text" id="dropName" spellcheck="false"></div>
       <div class="field" style="margin-top:6px" id="dropMatRow"><span>material</span><button class="btn mat" id="dropMat" type="button">choose…</button></div>

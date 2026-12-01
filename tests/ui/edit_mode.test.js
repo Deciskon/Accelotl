@@ -64,6 +64,22 @@ const errors = [];
     click($("editBtn"));
     step("edit mode: the edit bar", !$("editbar").hidden && E.on && $("editBtn").getAttribute("aria-pressed") === "true");
 
+    // ---- the size of a part from its menu: previewed at once, a pending edit, undone
+    click(row("pipe")); await sleep(320);
+    row("pipe").dispatchEvent(new w.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 420, clientY: 260 }));
+    const fld = k => $("selShape").querySelector(`input[data-shape-key="${k}"]`);
+    step("the pipe's menu shows its size (rIn, rOut, length, angles)", !!fld("rOut") && fld("rOut").value === "12" && fld("rIn").value === "10" && fld("length").value === "$L" && fld("dphi").placeholder.startsWith("360"),
+         [...$("selShape").querySelectorAll("input")].map(i => `${i.dataset.shapeKey}=${i.value || i.placeholder}`).join(" "));
+    const r0 = () => D().V.items.get("pipe").mesh.geometry.boundingBox.max.x;
+    const before = r0();
+    fld("rOut").value = "15"; fld("rOut").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await until(() => Math.abs(r0() - 15) < 0.5, 20000, "size preview");
+    step("rOut 12 -> 15: shown at once, a pending edit", Math.abs(before - 12) < 0.5 && S.pending.some(o => o.op === "set" && o.target === "pipe" && o.key === "rOut" && o.value === "15"), `outer radius ${before.toFixed(2)} -> ${r0().toFixed(2)} mm`);
+    $("ctx").hidden = true; S.cardOpen = false;
+    key("z", { ctrlKey: true });
+    await until(() => Math.abs(r0() - 12) < 0.5, 20000, "size undo");
+    step("undo: the old size again", !S.pending.length, `outer radius ${r0().toFixed(2)} mm`);
+
     // ---- drag the pipe (alone: a drag moves the whole selection): a pending move on the 1 mm grid; undo and redo
     click(row("pipe")); await sleep(320);
     const pipe0 = [...el("pipe")];
@@ -137,6 +153,8 @@ const errors = [];
     step("dropping a STEP file: saved into imports/, offered as a new version of trk", /saved as imports\/demo(-\d+)?\.step/.test($("dropText").textContent) && [...$("dropAs").options].some(o => o.value === "trk"),
          $("dropText").textContent);
     $("dropAs").value = "trk"; $("dropAs").dispatchEvent(new w.Event("change"));
+    await until(() => /identical|differ/.test($("dropReport").textContent), 60000, "change report");
+    step("before proposing it: the part-by-part report (the same file: identical)", /the geometry is identical/.test($("dropReport").textContent), $("dropReport").textContent.slice(0, 90));
     click($("dropOk"));
     await until(() => !$("diffView").hidden && $("diffView").querySelectorAll(".l.new").length > 0, 30000, "review of the new file");
     const newLines = [...$("diffView").querySelectorAll(".l.new .tx")].map(x => x.textContent);
