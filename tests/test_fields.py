@@ -366,10 +366,13 @@ class Motion(Base):
         def angle(h):        # signed angle from the momentum to the spin, in the bending plane
             px, py, sx, sy = (float(h[k]) for k in ("mom_x,MeV/c", "mom_y,MeV/c", "s_x", "s_y"))
             return math.atan2(px * sy - py * sx, px * sx + py * sy)
-        a = [angle(h) for h in hits]
+        a = [angle(hits[0])]
+        for h in hits[1:]:   # unwrapped: a muon that lives long precesses by more than pi
+            d = angle(h) - a[-1]
+            a.append(a[-1] + d - 2 * math.pi * round(d / (2 * math.pi)))
         gamma = math.hypot(self.P, self.M) / self.M
         per_turn = (a[-1] - a[0]) / (len(a) - 1)
-        self.assertAlmostEqual(abs(per_turn) / (2 * math.pi * self.A_MU * gamma), 1.0, delta=2e-3,
+        self.assertAlmostEqual(abs(per_turn) / (2 * math.pi * self.A_MU * gamma), 1.0, delta=1e-4,
                                msg=f"{per_turn} rad per turn, expected {2 * math.pi * self.A_MU * gamma}")
 
     def test_edm_tilts_the_spin_out_of_the_plane(self):
@@ -384,9 +387,11 @@ class Motion(Base):
         # reached after the fraction f of a turn, so crossing n happens after n + f turns
         R = self.P / (0.299792458 * self.B)
         f = math.asin(31 / R) / (2 * math.pi)
+        self.assertGreater(len(hits), 100)
         for n, h in enumerate(hits):
             expect = math.sin(delta) * math.sin((n + f) * phi_turn)       # spin about the tilted axis
-            self.assertAlmostEqual(abs(float(h["s_z"])) / abs(expect), 1.0, delta=2e-3, msg=f"crossing {n}")
+            # against the amplitude sin(delta), not |expect|: that passes through 0 twice per precession period
+            self.assertLess(abs(abs(float(h["s_z"])) - abs(expect)), 1e-4 * math.sin(delta), msg=f"crossing {n}")
         self.assertAlmostEqual(max(abs(float(h["s_z"])) for h in hits) / math.sin(delta), 1.0, delta=1e-3)   # tan(delta) = eta beta / 2a
 
 

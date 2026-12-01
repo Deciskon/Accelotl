@@ -14,6 +14,7 @@ from . import __version__, materials
 from .geom import mvec
 
 PACKAGE_VERSION = 1
+DEFAULT_DECAYS = ["mu+", "mu-"]       # DecayOutput: the decays of these particles (output decays=)
 
 
 def _solid(s, key, meshes, mesh_path):
@@ -116,6 +117,7 @@ def write_package(model, acc_path, text, need_beam=True):
         mats.append(d)
 
     solids, index, volumes, vindex = [], {}, [], {}
+    default_step = (model.physics or {}).get("stepmax")
     with open(os.path.join(pkg, "meshes.bin"), "wb") as meshes:
         for p in model.placements:
             if not p.enabled:
@@ -127,6 +129,9 @@ def write_package(model, acc_path, text, need_beam=True):
                  "rotation": list(p.transform.R), "position": list(p.transform.t),
                  "role": {"virtual": "virtual", "edep": "edep"}.get(getattr(p, "sensitive", "none"), "passive"),
                  "detector_id": len(volumes)}
+            sm = getattr(p, "stepmax", None)
+            if sm is not None and (default_step is None or sm < default_step):
+                v["stepmax"] = sm                     # finer than physics stepmax (else that one applies)
             parent = getattr(p, "parent", None)
             if parent is not None:                    # a daughter (GDML): placed in its mother, relative to it
                 v.update(parent=vindex[parent], rotation=list(p.local.R), position=list(p.local.t))
@@ -161,11 +166,13 @@ def write_package(model, acc_path, text, need_beam=True):
         "format": "accelotl-package", "version": PACKAGE_VERSION, "accelotl": __version__,
         "source": {"acc": os.path.abspath(acc_path), "sha256": hashlib.sha256(text.encode()).hexdigest(),
                    "imports": [{"id": i["id"], "file": i["file"], "sha256": i["sha"], "pinned": i["pinned"]} for i in model.imports]},
-        "world": {"material": model.world["material"], "half": model.world["half"]},
+        "world": dict({"material": model.world["material"], "half": model.world["half"]},
+                      **({"stepmax": model.world["stepmax"]} if model.world.get("stepmax") is not None
+                         and (default_step is None or model.world["stepmax"] < default_step) else {})),
         "materials": mats, "solids": solids, "volumes": volumes,
         "beam": beam, "physics": physics, "run": run,
         "output": {"dir": out, "virtual": o.get("virtual", True), "edep": o.get("edep", True), "trigger": o.get("trigger", True),
-                   "format": o.get("format", "root")},
+                   "decays": o.get("decays", DEFAULT_DECAYS), "seeds": o.get("seeds", False), "format": o.get("format", "root")},
         "fields": fields_json(model), "spin": spin_json(model), "tracking": dict(model.tracking or {}),
         "triggers": [{"name": t["name"], "start": t.get("start", []), "veto": t.get("veto", []), "window": t["window"],
                       "particle": t["particle"], "vetoParticle": t["vetoParticle"]} for t in model.triggers],

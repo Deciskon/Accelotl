@@ -128,6 +128,77 @@ class StepImport(unittest.TestCase):
         tb = sorted(tuple(round(x, 9) for x in s.transform.t) for s in b)
         self.assertEqual(ta, tb)
 
+    def test_a_cad_revision_meshes_only_the_changed_parts(self):
+        """The mesh cache is keyed by each solid's own B-rep: a revised file re-meshes only new or changed shapes,
+        and a part that only moved keeps its mesh (and is placed where the revision puts it)."""
+        from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.TopAbs import TopAbs_EDGE
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopoDS import TopoDS
+        from OCP.gp import gp_Pnt
+
+        def filleted(r):
+            blk = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), 10, 10, 10).Shape()
+            f = BRepFilletAPI_MakeFillet(blk)
+            f.Add(r, TopoDS.Edge(TopExp_Explorer(blk, TopAbs_EDGE).Current()))
+            return f.Shape()
+        d = self.tmp.name
+        step, acc = os.path.join(d, "rev.step"), os.path.join(d, "rev.acc")
+        with open(acc, "w") as f:
+            f.write("world material=G4_Galactic\nimport rev.step name=r tol=0.01 mode=mesh material=G4_Al\n")
+        a, b = filleted(1.5), filleted(2.5)
+        cad.write_step(step, [{"name": "keep", "shape": a, "transform": geom.Transform(t=(0, 0, 0)), "color": None},
+                              {"name": "move", "shape": a, "transform": geom.Transform(t=(30, 0, 0)), "color": None},
+                              {"name": "change", "shape": a, "transform": geom.Transform(t=(60, 0, 0)), "color": None}])
+        calls = []
+        real = cad.tessellate
+        def counting(shape, tol, angtol):
+            calls.append(1)
+            return real(shape, tol, angtol)
+        cache = compiler.CadCache(os.path.join(d, "cache"))
+        try:
+            cad.tessellate = counting
+            m1, _ = compiler.compile_file(acc, {}, cache)
+            n1 = len(calls)
+            cad.write_step(step, [{"name": "keep", "shape": a, "transform": geom.Transform(t=(0, 0, 0)), "color": None},
+                                  {"name": "move", "shape": a, "transform": geom.Transform(t=(30, 5, 0)), "color": None},
+                                  {"name": "change", "shape": b, "transform": geom.Transform(t=(60, 0, 0)), "color": None},
+                                  {"name": "new", "shape": b, "transform": geom.Transform(t=(90, 0, 0)), "color": None}])
+            os.utime(step, (os.stat(step).st_atime, os.stat(step).st_mtime + 5))
+            m2, _ = compiler.compile_file(acc, {}, compiler.CadCache(os.path.join(d, "cache")))   # a new session
+            n2 = len(calls) - n1
+        finally:
+            cad.tessellate = real
+        self.assertEqual(n1, 1)                     # three parts of one shape: meshed once
+        self.assertEqual(n2, 1)                     # the revision: only the new shape (changed and new share it)
+        p1 = {p.id.split("/")[-1]: p for p in m1.placements}
+        p2 = {p.id.split("/")[-1]: p for p in m2.placements}
+        self.assertEqual(sorted(p2), ["change", "keep", "move", "new"])
+        self.assertAlmostEqual(p2["move"].cad["pivot_global"][1] - p1["move"].cad["pivot_global"][1], 5.0, places=9)
+        self.assertNotAlmostEqual(p2["change"].rep["mesh_volume"], p1["change"].rep["mesh_volume"], places=3)
+        self.assertEqual(p2["keep"].rep["mesh_volume"], p1["keep"].rep["mesh_volume"])
+
+    def test_stl_export_contains_the_exact_parts(self):
+        """STL holds triangles only: exact parts (recognised CAD tubes, primitives) are written tessellated, not left out."""
+        from accelotl.exports import export
+        d = self.tmp.name
+        acc = os.path.join(d, "stl.acc")
+        with open(acc, "w") as f:
+            f.write("world material=G4_Galactic\nimport asm.step name=asm tol=0.01 material=G4_Al\n"
+                    "part plate box size=10,20,30 material=G4_Al position=100,0,0\n")
+        m, _ = compiler.compile_file(acc)
+        exact = [p.id for p in m.placements if "_mesh" not in m.solids[p.solid]]
+        self.assertIn("plate", exact)
+        self.assertTrue(any(i.startswith("asm/tube") for i in exact))
+        out = export(m, d, "stl", "stl")
+        self.assertTrue(any("exact part(s) written as triangles" in n for n in out["notes"]), out["notes"])
+        mesh = cad.read_stl(out["path"])
+        xs = mesh.vertices[0::3]
+        self.assertAlmostEqual(max(xs), 105.0, places=4)          # the plate's far face (float32 in STL)
+        n_parts = len(m.placements)
+        self.assertGreater(out["triangles"], 12 * n_parts)
+
 
 if __name__ == "__main__":
     unittest.main()

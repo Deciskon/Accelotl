@@ -19,15 +19,30 @@ def export(model, base_dir, stem, fmt_):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     notes = []
     if fmt_ == "stl":
-        items = []
+        items, exact = [], 0
         for p in model.placements:
             s = model.solids[p.solid]
             if not p.enabled:
                 continue
             if "_mesh" in s:
                 items.append((s["_mesh"], p.transform))
+                continue
+            # an exact part (Geant4 simulates the exact shape): STL holds triangles only, so write it tessellated
+            tol = (p.cad or {}).get("tol", 0.01)
+            if p.cad and cad.solid_shape(s) is not None:
+                L = Transform(p.cad["local_frame"]["rotation"], p.cad["local_frame"]["position"])
+                shape, T = cad.solid_shape(s), p.transform @ L.inverse()
             else:
-                notes.append(f"{p.id}: exact {p.kind}, not a mesh (use the STEP export)")
+                shape, T = (cad.primitive_shape(*_prim(s)) if cad.ocp_available() else None), p.transform
+            if shape is None:
+                notes.append(f"{p.id}: exact {p.kind}, not written (use the STEP export)")
+                continue
+            mesh, rep, _ = cad.tessellate(shape, tol, 20.0)
+            items.append((mesh, T))
+            exact += 1
+        if exact:
+            notes.append(f"{exact} exact part(s) written as triangles (measured deviation within each part's tol): "
+                         f"Geant4 simulates their exact shapes; the STEP export keeps them exact")
         name = f"{stem}-{stamp}.stl"
         n = cad.write_stl(os.path.join(out_dir, name), items, stem)
         return {"file": name, "path": os.path.join(out_dir, name), "triangles": n, "notes": notes}

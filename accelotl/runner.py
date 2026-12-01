@@ -63,7 +63,8 @@ def build(jobs=None, log=print):
     return accrun_path()
 
 
-def command(pkg_dir, events=None, threads=None, overlaps=0, overlap_tol=None, dump=None, gdml=None, no_run=False, seed=None):
+def command(pkg_dir, events=None, threads=None, overlaps=0, overlap_tol=None, dump=None, gdml=None, no_run=False, seed=None,
+            output=None, tracks=None, event_offset=None, event=None):
     exe = accrun_path()
     if not exe:
         raise RuntimeError("accrun is not built yet: run `./acc build` (or the Build button in the GUI)")
@@ -74,6 +75,14 @@ def command(pkg_dir, events=None, threads=None, overlaps=0, overlap_tol=None, du
         cmd += ["--threads", str(int(threads))]
     if seed is not None:
         cmd += ["--seed", str(int(seed))]
+    if output:
+        cmd += ["--output", output]
+    if tracks is not None:
+        cmd += ["--tracks", str(int(tracks))]
+    if event_offset:
+        cmd += ["--event-offset", str(int(event_offset))]
+    if event is not None:
+        cmd += ["--event", str(int(event))]
     if overlaps:
         cmd += ["--overlaps", str(int(overlaps))]
     if overlap_tol is not None:
@@ -85,6 +94,17 @@ def command(pkg_dir, events=None, threads=None, overlaps=0, overlap_tol=None, du
     if no_run:
         cmd.append("--no-run")
     return cmd
+
+
+def replay_source(run_dir, event):
+    """-> (seed, replay_dir, warning) for re-simulating EventID `event` of the run in run_dir (its metadata.json).
+    The replay goes to run_dir/replay_<event>, never over the run."""
+    md = read_json(os.path.join(run_dir, "metadata.json"))
+    if not md or md.get("seed") is None:
+        raise ValueError(f"no run in {run_dir} (metadata.json with its seed): give --seed")
+    if "seeding" not in md:
+        raise ValueError(f"the run in {run_dir} was made before per-event seeds: its events cannot be replayed")
+    return int(md["seed"]), os.path.join(run_dir, f"replay_{int(event)}"), md
 
 
 PROGRESS = re.compile(r"--> Event (\d+) starts")

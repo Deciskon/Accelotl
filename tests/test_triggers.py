@@ -34,6 +34,9 @@ output format=csv
 tracking deltaOneStep=1e-5 deltaChord=0.001 epsMax=1e-9 epsMin=1e-12
 """
 T_GATE = (-50 - 0.0005 + 100) / V            # when the muon hits the gate (ns)
+# Geant4's CSV writer prints 6 significant digits: x = -15.55 mm is known to +-5e-5 mm only; the field switching on
+# within a step adds ~3e-5 mm (depends on where the steps end, i.e. on the event's random numbers)
+X_TOL = 1e-4
 
 
 def x_at_vd(t0):
@@ -96,7 +99,7 @@ class Runs(Base):
         # straight until T_GATE + t0, then the circle of radius R (bending towards -x for mu+ in +y)
         x, dz = x_at_vd(0.5)
         h = min((r for r in vd if r["ParticleID"] == "-13" and r["DetName"] == "VD"), key=lambda r: float(r["Time,us"]))
-        self.assertAlmostEqual(float(h["pos_x,mm"]), x, delta=5e-5)
+        self.assertAlmostEqual(float(h["pos_x,mm"]), x, delta=X_TOL)
         self.assertAlmostEqual(float(h["mom_x,MeV/c"]) / float(h["mom_z,MeV/c"]), -math.tan(math.asin(dz / R)), delta=1e-5)
         arc = R * math.asin(dz / R)
         self.assertAlmostEqual(float(h["Time,us"]) * 1000, T_GATE + 0.5 + arc / V, delta=1e-5)
@@ -119,7 +122,7 @@ class Runs(Base):
         vd, trig = self.outputs(out)
         self.assertEqual((trig[0]["Fired"], trig[0]["Vetoed"]), ("1", "0"))
         h = min((r for r in vd if r["ParticleID"] == "-13"), key=lambda r: float(r["Time,us"]))
-        self.assertAlmostEqual(float(h["pos_x,mm"]), x_at_vd(0.5)[0], delta=5e-5)
+        self.assertAlmostEqual(float(h["pos_x,mm"]), x_at_vd(0.5)[0], delta=X_TOL)
         # and a veto by another particle type does not count either (vetoParticle defaults to particle=)
         out, _ = self.run_acc(BASE + veto + "trigger k start=Gate veto=Veto window=0.4 vetoParticle=e+\n"
                               "field kick uniform B=0,1,0 trigger=k t0=0.5\nrun events=1 threads=1 seed=7\n")

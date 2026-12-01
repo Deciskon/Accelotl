@@ -212,3 +212,14 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .colorpop input[type=text] { width: 84px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); font: 12px var(--mono); color: inherit; }
 #trkList { max-height: 24vh; }
 #trkList .it.hl { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* edit mode */
+#editBtn[aria-pressed="true"] { background: var(--meas); color: #fff; border-color: var(--meas); }
+.editbar { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: center; max-width: 94%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 12.5px; box-shadow: 0 3px 10px rgba(0,0,0,.15); }
+.editbar .palette { display: flex; gap: 3px; }
+.editbar .palette button { cursor: grab; padding: 3px 7px; border: 1px dashed var(--line); border-radius: 5px; background: var(--bg); color: var(--fg); font: inherit; }
+.editbar #editInfo { min-width: 12ch; }
+.matebar { position: absolute; top: 96px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; gap: 8px; align-items: center; padding: 5px 8px; border: 1px solid var(--meas); border-radius: 6px; background: var(--panel); font-size: 12.5px; }
+.dropzone { position: absolute; inset: 10px; z-index: 6; display: flex; align-items: center; justify-content: center; border: 3px dashed var(--meas); border-radius: 12px; background: rgba(232, 89, 12, .08); font: 600 16px var(--font); color: var(--meas); pointer-events: none; }
+.view.editing canvas { cursor: grab; }
+.view.editing.dragging canvas { cursor: grabbing; }

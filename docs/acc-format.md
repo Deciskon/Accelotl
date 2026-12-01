@@ -21,13 +21,13 @@ One statement per line: `command [positional ...] [key=value ...]`.
 | command | purpose |
 |---|---|
 | `param name=value ...` | parameters (command-line values given as `name=value` override them) |
-| `world material=G4_Galactic [size=x,y,z] [margin=50]` | the world volume (default `G4_Galactic`, sized from the geometry) |
+| `world material=G4_Galactic [size=x,y,z] [margin=50] [stepmax=mm]` | the world volume (default `G4_Galactic`, sized from the geometry); `stepmax`: see "Step limits" |
 | `material NAME density=g/cm3 elements=C:9,H:10` | a material by atom counts |
 | `material NAME density=g/cm3 fractions=G4_Al:0.95,Si:0.05` | a material by mass fractions (NIST materials or elements; must sum to 1) |
-| `part NAME SHAPE ... material= [position=] [rotation=] [color=] [enabled=0] [sensitive=edep\|virtual]` | a primitive solid placed in the world; `sensitive=edep` records energy deposits (`DetectorOutput`), `sensitive=virtual` every crossing (`VirtualOutput`, as for a `virtualdetector`) |
+| `part NAME SHAPE ... material= [position=] [rotation=] [color=] [enabled=0] [sensitive=edep\|virtual] [stepmax=mm]` | a primitive solid placed in the world; `sensitive=edep` records energy deposits (`DetectorOutput`), `sensitive=virtual` every crossing (`VirtualOutput`, as for a `virtualdetector`) |
 | `virtualdetector NAME SHAPE ...` | a virtual detector (material defaults to the world's); every crossing goes to `VirtualOutput` |
-| `import FILE [name=] [tol=0.01] [angtol=20] [mode=auto\|exact\|mesh] [material=] [color=] [position=] [rotation=] [units=mm] [sha=] [cad=URL]` | a STEP (`.step`/`.stp`) or STL file, or the geometry of a Geant4 application as GDML (`.gdml`, see "GDML import") |
-| `override PATTERN key=value ...` | settings for imported parts: `material color mode tol angtol offset rotate enabled sensitive` |
+| `import FILE [name=] [tol=0.01] [angtol=20] [mode=auto\|exact\|mesh] [material=] [color=] [position=] [rotation=] [units=mm] [sha=] [cad=URL] [stepmax=mm]` | a STEP (`.step`/`.stp`) or STL file, or the geometry of a Geant4 application as GDML (`.gdml`, see "GDML import") |
+| `override PATTERN key=value ...` | settings for imported parts: `material color mode tol angtol offset rotate enabled sensitive stepmax` |
 | `fieldmap NAME file= [scale=] [position=] [rotation=] [interpolation=spline\|centripetal\|linear] [time=] [t0=] [trigger=]` | a B or E field map (see "Fields"); a folder is a map in z slices |
 | `field NAME uniform B=bx,by,bz E=ex,ey,ez [size=x,y,z] [position=] [rotation=] [scale=] [time=] [t0=] [trigger=]` | a uniform field (B in tesla, E in kV/mm), everywhere or inside a box |
 | `trigger NAME start=PARTS [veto=PARTS window=ns] [particle=mu+] [vetoParticle=]` | a per-event trigger that switches fields on (see "Triggers") |
@@ -36,10 +36,10 @@ One statement per line: `command [positional ...] [key=value ...]`.
 | `beam file= [first=] [last=] [scale=1] [position=] [rotation=]` | primaries from a G4beamline BLTrackFile: `x y z Px Py Pz t PDGid EventID TrackID ParentID Weight [Sx Sy Sz]`, mm (or a `#cm`/`#m` unit line) and MeV/c; `first`/`last` select EventIDs; `scale` multiplies the momenta; `position`/`rotation` place the file's frame (positions `R·x + position`, momenta and spins `R·p`) |
 | `beam particle=mu+ momentum=28 \| energy=… [position=] [direction=]` | or a particle gun (momentum in MeV/c, or kinetic energy in MeV) |
 | `beam … polarization=sx,sy,sz` | the initial spin (gun, or a beam file without spin columns; for a file it is in the file's frame, like its spin columns) |
-| `physics LIST [stepmax=mm]` | a Geant4 reference physics list by name (default `FTFP_BERT`); `stepmax` limits the step in every volume |
+| `physics LIST [stepmax=mm]` | a Geant4 reference physics list by name (default `FTFP_BERT`); `stepmax` limits the step in every volume (see "Step limits") |
 | `trajectories colors="mu+:#f08c00,e-:#ff2a2a"` | display colours of the run's tracks in the GUI, by Geant4 particle name (others: positive blue, negative red, neutral green, as in Geant4). Set by right-clicking a particle in the GUI |
-| `run [events=1000] [threads=1] [seed=] [tracks=20]` | `tracks`: trajectories of the first N events are kept for the GUI; without `seed` a random one is used and recorded |
-| `output [dir=results/<file>] [virtual=1] [edep=1] [trigger=1] [format=root\|csv]` | where `DetectorOutput.root` (trees `VirtualOutput`, `DetectorOutput`, `TriggerOutput`), `metadata.json`, `overlaps.json` and `tracks/` go; `csv` writes one CSV file per tree instead (no ROOT needed to read it; with several threads, one file per tree and thread: `…_t0.csv`, `…_t1.csv`, …) |
+| `run [events=1000] [threads=1] [seed=] [tracks=20]` | `tracks`: trajectories of the first N events are kept for the GUI; without `seed` a random one is used and recorded. Every event is seeded from `seed` and its EventID (see "Seeds") |
+| `output [dir=results/<file>] [virtual=1] [edep=1] [trigger=1] [decays=mu+,mu-] [seeds=0] [format=root\|csv]` | where `DetectorOutput.root` (trees `VirtualOutput`, `DetectorOutput`, `TriggerOutput`, `DecayOutput`, `SeedOutput`), `metadata.json`, `overlaps.json` and `tracks/` go; `decays`: the particles whose decays `DecayOutput` records (names, `charged`, `any`; `0`: no `DecayOutput`); `seeds=1` adds `SeedOutput`; `csv` writes one CSV file per tree instead (no ROOT needed to read it; with several threads, one file per tree and thread: `…_t0.csv`, `…_t1.csv`, …). **Geant4's CSV writer prints 6 significant digits** (e.g. 0.01 mm at 1 m): use ROOT for precise analyses |
 
 An unknown command or attribute is an **error**, never silently ignored.
 
@@ -54,6 +54,27 @@ An unknown command or attribute is an **error**, never silently ignored.
 | `cons` | `rOut1= rOut2= length= [rIn1=0] [rIn2=0] [phi0] [dphi]` |
 | `sphere` | `rOut= [rIn=0] [phi0] [dphi] [theta0=0] [dtheta=180]` |
 | `polycone` | `z=z1,z2,... rOut=r1,r2,... [rIn=...] [phi0] [dphi]` |
+
+### Step limits
+
+A step limit is the longest step Geant4 takes in a volume (charged particles). Shorter steps sample energy loss,
+scattering and boundary crossings in more detail: in a thin scintillator, for example, the energy-deposit spectrum
+changes at the per-cent level between 0.7 mm and 0.07 mm steps.
+
+- `physics stepmax=` applies to every volume, the world included.
+- `stepmax=` on `world`, a `part`/`virtualdetector`, an `import` (all its parts) or an `override` (the matching parts;
+  wildcards allowed) applies to those volumes only. An override's value replaces its import's.
+- The finer limit always wins: a volume's own `stepmax` can only make steps shorter than `physics stepmax`, never
+  longer (a coarser one has no effect and is reported as a warning). So no setting loses detail by accident.
+- A limit belongs to its volume only, not to the parts placed inside it (as in Geant4).
+- In the GUI, the step limit is in a part's right-click menu (for all selected parts at once).
+
+Example: steps of at most 0.707 mm in the vacuum, 0.0707 mm in a thin trigger scintillator, none elsewhere:
+
+```
+world material=G4_Galactic stepmax=0.707
+part gate box size=40,40,0.1 material=G4_PLASTIC_SC_VINYLTOLUENE stepmax=0.0707
+```
 
 ## CAD imports
 
@@ -73,6 +94,28 @@ import cad/assembly.step name=asm tol=0.01 mode=auto material=G4_Al sha=01234567
 - **`offset=dx,dy,dz` and `rotate=X()...`** move a part **relative to its CAD placement**: the rotation is about the part's centre, then the translation is applied, both in the import frame. Such parts are marked "moved from CAD" everywhere. Moving a part back removes the override again.
 - **`sha=`** pins the file. If the file changes (for example after a re-export from CAD), the compile fails until the change has been reviewed (CAD tab → Compare → Use the new version → review the new `sha=`).
 - **`units=`** is for STL files only (STL carries no unit). STEP units are converted to mm automatically.
+- **`cad=URL`** links the import to its CAD source. *Open in CAD* opens a web link (Onshape) in the browser, or a local file with the configured CAD command. **`cadv=`** records which Onshape state the STEP was exported from (set by the CAD tab, see below).
+- **Revisions are cheap:** meshes are cached per solid, keyed by the solid's own exact geometry, so a revised CAD file re-meshes only the parts that changed (a part that only moved keeps its mesh).
+
+### Onshape (read-only)
+
+An import with `cad=https://cad.onshape.com/documents/<document>/w/<workspace>/e/<element>` can be checked against the
+Onshape document, in the CAD tab or with `./acc onshape status|materials|volumes FILE.acc [--import NAME]`:
+
+- **changed?** — has the document changed since the state recorded in `cadv=` (the STEP was exported from)? The CAD
+  tab records `cadv=` for you, as a reviewed edit, right after you export a new STEP.
+- **materials** — Onshape's material of every part, proposed as Geant4 materials: a NIST material when its density is
+  within 2 % of Onshape's, else that composition at Onshape's density (`material X density= fractions=G4_Y:1`), or a
+  defined compound (PEEK, ABS). Every change is a reviewed edit; unknown materials are listed, not guessed.
+- **volumes** — Onshape's own volume of every part (its geometry kernel) against Accelotl's exact B-rep and simulation
+  mesh: an independent check of the CAD transfer.
+
+Accelotl only **reads** from Onshape: its client can only send GET requests, and only to a fixed list of read
+endpoints (current state, versions, parts and their materials, mass properties). It never creates, changes or deletes
+anything in Onshape, so the STEP file is exported from Onshape by hand, as before. API keys (from Onshape's developer
+portal) are read from `ACCELOTL_ONSHAPE_ACCESS_KEY` and `ACCELOTL_ONSHAPE_SECRET_KEY`, or from
+`{"onshape": {"access_key": ..., "secret_key": ...}}` in `~/.config/accelotl/config.json`; they are only sent, as request
+signatures, to `https://*.onshape.com`.
 
 ## GDML import (optional)
 
@@ -169,10 +212,38 @@ fieldmap kicker file=maps/kicker/ scale=250 time=maps/pulse.txt t0=150 trigger=k
   - `EventID, Trigger, Fired, Vetoed`;
   - `StartTime,us`, `StartPart`, `StartTrackID`, `StartParticleID`: when, where and by which particle it was armed;
   - `VetoTime,us` (−1 without a veto), `VetoPart`, `VetoTrackID`, `VetoParticleID`.
+- `DecayOutput` (`output decays=`, default `mu+,mu-`): one row per decay of those particles, in flight or at rest (the step that a decay process ends):
+  - `EventID, TrackID, ParticleID`, `DetName` (the part it decayed in), `AtRest` (1: it had stopped);
+  - `Time,us`, `pos_*,mm`, and just before the decay `mom_*,MeV/c` and `s_*` (spin);
+  - `DaughterID` (PDG code of the most energetic charged daughter, e.g. the e+ of a mu+; 0 if none), its `dmom_*,MeV/c` and `dEkin,MeV`.
+- `SeedOutput` (`output seeds=1`): `EventID, Seed1, Seed2`, the seeds each event was simulated with (see "Seeds").
 - `DetName` is the Accelotl part name. `DetectorID` is its index.
-- `EventID` is the beam file's EventID (with a gun: the Geant4 event number).
+- `EventID` is the beam file's EventID (with a gun: the event number, counted from `--event-offset`).
 
-`metadata.json` records the Geant4 version, physics list, threads, seed, events, timings, the `.acc` file and its checksum, how many mesh facets Geant4 rejected (should be 0), the trigger counts, and how many stuck tracks were killed (should be 0). A geometry check (no events) writes the same record to `check.json` instead, and leaves the last run's `metadata.json` and trajectories alone.
+### Seeds
+
+Every event is seeded on its own, from the run seed and its EventID: `Seed1, Seed2` = the lowest 31 bits (made odd) of `a = SplitMix64(SplitMix64(seed) + EventID)` and of `SplitMix64(a)`, set with `G4Random::setTheSeeds` before the event's primaries. When a beam file repeats an EventID (one line is one event), its n-th repeat uses `SplitMix64(a + n)` instead of `a`. So an event depends only on the run seed and its EventID:
+
+- the same `seed` gives the same events with any number of threads;
+- a large run can be split into jobs (`--event-offset`, same `--seed`) that together give exactly the events of one run;
+- any event can be re-simulated alone, with all its trajectories (`--event ID`, same `--seed`).
+
+### Running without the GUI
+
+`./acc run FILE.acc` simulates without the GUI (the GUI is only for building and checking the model). For large runs:
+
+```sh
+./acc run model.acc --events 1000000 --threads 32 --tracks 0     # no trajectories for the GUI
+# the same run as 4 jobs (e.g. on a cluster): same seed, consecutive offsets, one directory each
+./acc run model.acc --seed 42 --events 250000 --event-offset 0      --output out/job0
+./acc run model.acc --seed 42 --events 250000 --event-offset 250000 --output out/job1   # ...
+# one event again, with all its trajectories (seed from the run's metadata.json), into <run>/replay_ID
+./acc run model.acc --output out/job1 --event 312345
+```
+
+On a machine without Python, run the runner on the package directly (`.accelotl/run/<file>/`, written by `./acc run` or the GUI): `accrun PACKAGE [--events N] [--threads N] [--seed N] [--output DIR] [--tracks N] [--event-offset N | --event ID]`. With a beam file, `--event-offset N` starts at its N-th particle.
+
+`metadata.json` records the Geant4 version, physics list, threads, seed and seeding, events, event offset (and the replayed EventID, for a replay), timings, the `.acc` file and its checksum, how many mesh facets Geant4 rejected (should be 0), the trigger counts, the number of decays recorded, and how many stuck tracks were killed (should be 0). A geometry check (no events) writes the same record to `check.json` instead, and leaves the last run's `metadata.json` and trajectories alone.
 
 `tracks/thread_N.txt` holds the trajectories of the first `run tracks=N` events, for the GUI: a line `T event EventID TrackID PDG points charge name` (charge in e, the Geant4 particle name), then one `x y z` line (mm) per step point.
 

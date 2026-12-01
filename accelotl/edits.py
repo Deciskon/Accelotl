@@ -10,6 +10,12 @@ Operations (from the GUI, JSON):
   {"op": "unset", "target": <placement id>, "key": k}
   {"op": "move",  "target": <placement id>, "rotation": [9], "position": [3]}   # new global transform
   {"op": "set_import", "target": <import id>, "key": k, "value": "text"}
+  {"op": "define_material", "name": N, "line": "material N density=... elements=..."}
+  {"op": "add_part",       "name": N, "line": "part N box size=... material=... position=..."}
+  {"op": "remove_part",    "target": <part name>}                        # a part/virtualdetector statement
+  {"op": "duplicate_part", "target": <part name>, "name": N, "position": [3] (optional)}
+  {"op": "add_import",     "name": N, "line": "import FILE name=N ..."}
+  {"op": "import_file",    "target": <import id>, "value": "new/file.step"}   # a new version of the CAD file
 Each may carry "label" (a description for the review list).
 """
 import difflib
@@ -83,6 +89,32 @@ def _find(stmts, kind, ident, params):
     return None
 
 
+def part_line(op):
+    """`part NAME SHAPE k=v ... material= position= rotation=` from an add_part operation's fields (numbers written
+    like every move: 9 decimals, rotation as X(a),Y(b),Z(c))"""
+    words = [op.get("command", "part"), op["name"], op["shape"]]
+    words += [f"{k}={v if isinstance(v, str) else (','.join(_num(x) for x in v) if isinstance(v, (list, tuple)) else _num(v))}"
+              for k, v in (op.get("params") or {}).items()]
+    if op.get("material"):
+        words.append(f"material={op['material']}")
+    pos = op.get("position")
+    if pos is not None and any(abs(x) > 1e-12 for x in pos):
+        words.append("position=" + ",".join(_num(x) for x in pos))
+    if op.get("rotation") is not None:
+        rs = rotation_string(op["rotation"], 10)
+        if rs:
+            words.append(f"rotation={rs}")
+    return " ".join(words)
+
+
+def _last(stmts, commands):
+    found = None
+    for st in stmts:
+        if st.command in commands:
+            found = st
+    return found
+
+
 def _override_anchor(stmts, import_st, import_id, params):
     """The statement after which a new override line for this import goes."""
     anchor, seen = import_st, False
@@ -118,6 +150,62 @@ def apply_op(text, op, scene_index, params):
             line = f"trajectories colors={syntax.quote(value)}"
             text = insert_after(text, anchor, line) if anchor is not None else text.rstrip("\n") + "\n" + line + "\n"
         return text, op.get("label") or f"track colours: {value or 'Geant4 defaults'}"
+    if kind == "define_material":            # a new `material NAME ...` line (e.g. proposed from the CAD's materials)
+        name, line = op["name"], op["line"]
+        if any(s.command == "material" and s.positional and s.positional[0].value == name for s in stmts):
+            raise EditError(f"material {name} is already defined")
+        anchor = ([s for s in stmts if s.command == "material"] or [s for s in stmts if s.command == "world"] or [None])[-1]
+        text = insert_after(text, anchor, line) if anchor is not None else line + "\n" + text
+        return text, op.get("label") or f"define material {name}"
+    if kind == "add_part":                   # a new part (e.g. dropped from the GUI's palette)
+        name = op["name"]
+        if not op.get("line"):
+            op = dict(op, line=part_line(op))
+        if _find(stmts, "statement", name, params) is not None:
+            raise EditError(f"a part named {name} exists already")
+        anchor = _last(stmts, ("part", "virtualdetector")) or _last(stmts, ("override", "import")) \
+            or _last(stmts, ("material",)) or _last(stmts, ("world",))
+        text = insert_after(text, anchor, op["line"]) if anchor is not None else text.rstrip("\n") + "\n" + op["line"] + "\n"
+        return text, op.get("label") or f"add {name}"
+    if kind == "remove_part":
+        st = _find(stmts, "statement", op["target"], params)
+        if st is None:
+            raise EditError(f"'{op['target']}' is not a part statement (CAD parts are excluded instead: enabled=0)")
+        return remove_statement(text, st), op.get("label") or f"remove {op['target']}"
+    if kind == "duplicate_part":
+        st = _find(stmts, "statement", op["target"], params)
+        if st is None:
+            raise EditError(f"only part statements can be duplicated, not '{op['target']}'")
+        name = op["name"]
+        if _find(stmts, "statement", name, params) is not None:
+            raise EditError(f"a part named {name} exists already")
+        s0 = text.rfind("\n", 0, st.start) + 1
+        seg, nm = text[s0:st.line_end], st.positional[0]
+        seg = seg[:nm.start - s0] + name + seg[nm.end - s0:]
+        text = insert_after(text, st, seg)
+        if op.get("position") is not None:
+            new = _find(syntax.parse(text)[0], "statement", name, params)
+            text = set_value(text, new, "position", ",".join(_num(x) for x in op["position"]))
+        if op.get("rotation") is not None:
+            new = _find(syntax.parse(text)[0], "statement", name, params)
+            rs = rotation_string(op["rotation"], 10)
+            text = set_value(text, new, "rotation", rs) if rs else unset_value(text, new, "rotation")
+        return text, op.get("label") or f"duplicate {op['target']} as {name}"
+    if kind == "add_import":
+        if _find(stmts, "import", op["name"], params) is not None:
+            raise EditError(f"an import named {op['name']} exists already")
+        imps = [s for s in stmts if s.command == "import"]
+        anchor = _override_anchor(stmts, imps[-1], _import_id(imps[-1], params), params) if imps else \
+            (_last(stmts, ("material",)) or _last(stmts, ("world",)))
+        text = insert_after(text, anchor, op["line"]) if anchor is not None else text.rstrip("\n") + "\n" + op["line"] + "\n"
+        return text, op.get("label") or f"import {op['name']}"
+    if kind == "import_file":
+        st = _find(stmts, "import", op["target"], params)
+        if st is None:
+            raise EditError(f"import '{op['target']}' not found")
+        a = st.positional[0]
+        return text[:a.vstart] + syntax.quote(op["value"]) + text[a.vend:], \
+            op.get("label") or f"{op['target']}: new CAD file {a.value} → {op['value']}"
     if kind == "set_import":
         st = _find(stmts, "import", op["target"], params)
         if st is None:
@@ -197,10 +285,10 @@ def _set_override(text, p, key, value, params):
 
 
 def _dedupe(ops):
-    """The last operation per (op, target, key) wins; move replaces earlier moves."""
+    """The last operation per (op, target, key, name) wins; move replaces earlier moves."""
     out, index = [], {}
     for op in ops:
-        k = (op.get("op"), op.get("target"), op.get("key"))
+        k = (op.get("op"), op.get("target"), op.get("key"), op.get("name"))
         if k in index:
             out[index[k]] = None
         index[k] = len(out)

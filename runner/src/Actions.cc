@@ -15,8 +15,11 @@
 #include "G4Threading.hh"
 #include "G4Track.hh"
 #include "G4VProcess.hh"
+#include "Randomize.hh"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cmath>
 #include <sstream>
 
@@ -45,14 +48,36 @@ G4ThreeVector PrimaryGenerator::polarization(const Json& b) {
   return v.mag2() > 0 ? v.unit() : v;
 }
 
+void eventSeeds(long long runSeed, long eventId, int repeat, long seeds[2]) {
+  auto mix = [](std::uint64_t z) {         // SplitMix64
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  };
+  std::uint64_t a = mix(mix(static_cast<std::uint64_t>(runSeed)) + static_cast<std::uint64_t>(eventId));
+  if (repeat > 0) a = mix(a + static_cast<std::uint64_t>(repeat));
+  const std::uint64_t b = mix(a);
+  seeds[0] = static_cast<long>(a & 0x7fffffffULL) | 1;     // positive and non-zero
+  seeds[1] = static_cast<long>(b & 0x7fffffffULL) | 1;
+}
+
 void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
   const auto& b = fP["beam"];
   auto* table = G4ParticleTable::GetParticleTable();
-  long inputId = event->GetEventID();
+  // the event's identity and its own seeds, before anything random happens in it (see eventSeeds)
+  const BeamParticle* line = nullptr;
   if (fBeam) {
     const auto idx = static_cast<std::size_t>(event->GetEventID());
     if (idx >= fBeam->size()) G4Exception("accrun", "beam", FatalException, "more events than particles in the beam file");
-    const BeamParticle& q = (*fBeam)[idx];
+    line = &(*fBeam)[idx];
+  }
+  const long inputId = line ? line->eventId : event->GetEventID() + fCfg.eventOffset;
+  long seeds[3] = {0, 0, 0};             // 0-terminated
+  eventSeeds(fCfg.runSeed, inputId, line ? line->repeat : 0, seeds);
+  G4Random::setTheSeeds(seeds);
+  if (line) {
+    const BeamParticle& q = *line;
     G4ParticleDefinition* def = table->FindParticle(q.pdg);
     if (!def) {
       std::ostringstream m; m << "unknown PDG code " << q.pdg << " (EventID " << q.eventId << ")";
@@ -63,7 +88,6 @@ void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
     setMomentum(def, G4ThreeVector(q.px * MeV, q.py * MeV, q.pz * MeV));
     fGun->SetParticleTime(q.t * ns);
     fGun->SetParticlePolarization(q.hasSpin ? G4ThreeVector(q.sx, q.sy, q.sz) : polarization(b));
-    inputId = q.eventId;
   } else {
     G4ParticleDefinition* def = table->FindParticle(b["particle"].s());
     if (!def) G4Exception("accrun", "beam", FatalException, ("unknown particle " + b["particle"].s()).c_str());
@@ -82,7 +106,7 @@ void PrimaryGenerator::GeneratePrimaries(G4Event* event) {
     m << "primary of EventID " << inputId << " starts outside the world at (" << x.x() / mm << ", " << x.y() / mm << ", " << x.z() / mm << ") mm";
     G4Exception("accrun", "beam", FatalException, m.str().c_str());
   }
-  event->SetUserInformation(new EventInfo(inputId));
+  event->SetUserInformation(new EventInfo(inputId, seeds[0], seeds[1]));
   fGun->GeneratePrimaryVertex(event);
 }
 
@@ -93,7 +117,7 @@ RunAction::RunAction(const RunConfig& cfg) : fCfg(cfg) {
   am->SetDefaultFileType(fCfg.format);       // root or csv
   am->SetVerboseLevel(0);
   am->SetNtupleMerging(true);
-  if (fCfg.virtualOut) {   // id 0
+  if (fCfg.virtualOut) {   // ids: fCfg.idVirtual, idEdep, idTrigger, idDecay, idSeed, created in this order
     am->CreateNtuple("VirtualOutput", "VirtualOutputS");
     am->CreateNtupleIColumn("EventID");
     am->CreateNtupleSColumn("DetName");
@@ -104,7 +128,7 @@ RunAction::RunAction(const RunConfig& cfg) : fCfg(cfg) {
       am->CreateNtupleFColumn(c);
     am->FinishNtuple();
   }
-  if (fCfg.edepOut) {      // id 1 (or 0)
+  if (fCfg.edepOut) {
     am->CreateNtuple("DetectorOutput", "DetectorOutputS");
     am->CreateNtupleIColumn("EventID");
     am->CreateNtupleSColumn("DetName");
@@ -131,14 +155,35 @@ RunAction::RunAction(const RunConfig& cfg) : fCfg(cfg) {
     am->CreateNtupleIColumn("VetoParticleID");
     am->FinishNtuple();
   }
+  if (fCfg.decayOut) {     // one row per decay of the chosen particles (output decays=)
+    am->CreateNtuple("DecayOutput", "DecayOutputS");
+    am->CreateNtupleIColumn("EventID");
+    am->CreateNtupleIColumn("TrackID");
+    am->CreateNtupleIColumn("ParticleID");
+    am->CreateNtupleSColumn("DetName");          // the part it decayed in
+    am->CreateNtupleIColumn("AtRest");           // 1: it had stopped (decay at rest), 0: in flight
+    am->CreateNtupleDColumn("Time,us");
+    for (const char* c : {"pos_x,mm", "pos_y,mm", "pos_z,mm"}) am->CreateNtupleDColumn(c);
+    for (const char* c : {"mom_x,MeV/c", "mom_y,MeV/c", "mom_z,MeV/c", "s_x", "s_y", "s_z"}) am->CreateNtupleFColumn(c);   // just before the decay
+    am->CreateNtupleIColumn("DaughterID");       // the most energetic charged daughter (e.g. the e+ of a mu+), 0 if none
+    for (const char* c : {"dmom_x,MeV/c", "dmom_y,MeV/c", "dmom_z,MeV/c", "dEkin,MeV"}) am->CreateNtupleFColumn(c);
+    am->FinishNtuple();
+  }
+  if (fCfg.seedOut) {      // the seeds every event was simulated with (output seeds=1)
+    am->CreateNtuple("SeedOutput", "SeedOutputS");
+    am->CreateNtupleIColumn("EventID");
+    am->CreateNtupleIColumn("Seed1");
+    am->CreateNtupleIColumn("Seed2");
+    am->FinishNtuple();
+  }
 }
 
 void RunAction::BeginOfRunAction(const G4Run*) {
-  if (fCfg.virtualOut || fCfg.edepOut || fCfg.triggerOut) G4AnalysisManager::Instance()->OpenFile(fCfg.outDir + "/DetectorOutput." + fCfg.format);
+  if (fCfg.virtualOut || fCfg.edepOut || fCfg.triggerOut || fCfg.decayOut || fCfg.seedOut) G4AnalysisManager::Instance()->OpenFile(fCfg.outDir + "/DetectorOutput." + fCfg.format);
 }
 
 void RunAction::EndOfRunAction(const G4Run*) {
-  if (!(fCfg.virtualOut || fCfg.edepOut || fCfg.triggerOut)) return;
+  if (!(fCfg.virtualOut || fCfg.edepOut || fCfg.triggerOut || fCfg.decayOut || fCfg.seedOut)) return;
   auto* am = G4AnalysisManager::Instance();
   am->Write();
   am->CloseFile();
@@ -157,7 +202,7 @@ void EventAction::Record(const G4Step* step) {
   const int id = t->GetTrackID();
   auto it = fTracks.find(id);
   if (it == fTracks.end()) {
-    if (fTracks.size() >= 200) return;                     // at most 200 tracks per event
+    if (static_cast<int>(fTracks.size()) >= fCfg.maxTracksPerEvent) return;   // 200 per event (a replay keeps all)
     it = fTracks.emplace(id, Track{t->GetDefinition()->GetPDGEncoding(), t->GetDefinition()->GetPDGCharge() / eplus, t->GetDefinition()->GetParticleName(), {}}).first;
     it->second.pts.push_back(step->GetPreStepPoint()->GetPosition());
   }
@@ -171,7 +216,7 @@ void EventAction::EndOfEventAction(const G4Event* event) {
   if (triggers::count() > 0) {
     triggers::endEvent();               // all tracks are done: decide what is still open
     if (fCfg.triggerOut) {
-      const int tId = (fCfg.virtualOut ? 1 : 0) + (fCfg.edepOut ? 1 : 0);
+      const int tId = fCfg.idTrigger;
       const auto& st = triggers::state();
       for (std::size_t i = 0; i < st.size(); ++i) {
         const TriggerState& s = st[i];
@@ -193,9 +238,16 @@ void EventAction::EndOfEventAction(const G4Event* event) {
     }
   }
   auto* sdm = G4SDManager::GetSDMpointer();
-  if (fVirtualHC == -2) fVirtualHC = fCfg.virtualOut ? sdm->GetCollectionID("Virtual/VirtualHits") : -1;
-  if (fEdepHC == -2) fEdepHC = fCfg.edepOut ? sdm->GetCollectionID("Edep/EdepHits") : -1;
-  const int vId = 0, eId = fCfg.virtualOut ? 1 : 0;
+  // a model without virtual or edep parts has no such detector: its tree stays empty (and Geant4 stays quiet)
+  if (fVirtualHC == -2) fVirtualHC = fCfg.virtualOut && sdm->FindSensitiveDetector("Virtual", false) ? sdm->GetCollectionID("Virtual/VirtualHits") : -1;
+  if (fEdepHC == -2) fEdepHC = fCfg.edepOut && sdm->FindSensitiveDetector("Edep", false) ? sdm->GetCollectionID("Edep/EdepHits") : -1;
+  const int vId = fCfg.idVirtual, eId = fCfg.idEdep;
+  if (fCfg.seedOut && info) {
+    am->FillNtupleIColumn(fCfg.idSeed, 0, static_cast<G4int>(eventId));
+    am->FillNtupleIColumn(fCfg.idSeed, 1, static_cast<G4int>(info->seeds[0]));
+    am->FillNtupleIColumn(fCfg.idSeed, 2, static_cast<G4int>(info->seeds[1]));
+    am->AddNtupleRow(fCfg.idSeed);
+  }
   G4HCofThisEvent* hce = event->GetHCofThisEvent();
   if (hce && fVirtualHC >= 0) {
     if (auto* hc = static_cast<HitsCollection*>(hce->GetHC(fVirtualHC))) {
@@ -264,12 +316,52 @@ void EventAction::EndOfEventAction(const G4Event* event) {
 
 namespace {
 std::atomic<long> gStuckKilled{0};
+std::atomic<long> gDecays{0};
 }
 
 long stuckTracksKilled() { return gStuckKilled.load(); }
+long decaysRecorded() { return gDecays.load(); }
+
+// a decay (any process of type fDecay ended the step: decay in flight or at rest) of a chosen particle
+void SteppingAction::RecordDecay(const G4Step* step) {
+  const G4Track* t = step->GetTrack();
+  const G4ParticleDefinition* d = t->GetDefinition();
+  if (!(fCfg.decayAny || (fCfg.decayCharged && d->GetPDGCharge() != 0) ||
+        std::find(fCfg.decayDefs.begin(), fCfg.decayDefs.end(), d) != fCfg.decayDefs.end())) return;
+  const G4StepPoint* post = step->GetPostStepPoint();
+  const auto* ev = G4EventManager::GetEventManager()->GetConstCurrentEvent();
+  const auto* info = ev ? static_cast<const EventInfo*>(ev->GetUserInformation()) : nullptr;
+  const long eventId = info ? info->inputEventId : (ev ? ev->GetEventID() : -1);
+  const G4Track* daughter = nullptr;                          // the most energetic charged daughter
+  if (const auto* sec = step->GetSecondaryInCurrentStep())
+    for (const G4Track* s : *sec)
+      if (s->GetDefinition()->GetPDGCharge() != 0 && (!daughter || s->GetKineticEnergy() > daughter->GetKineticEnergy())) daughter = s;
+  auto* am = G4AnalysisManager::Instance();
+  const int id = fCfg.idDecay;
+  const G4ThreeVector x = post->GetPosition(), p = post->GetMomentum(), s = post->GetPolarization();
+  am->FillNtupleIColumn(id, 0, static_cast<G4int>(eventId));
+  am->FillNtupleIColumn(id, 1, t->GetTrackID());
+  am->FillNtupleIColumn(id, 2, d->GetPDGEncoding());
+  am->FillNtupleSColumn(id, 3, step->GetPreStepPoint()->GetPhysicalVolume()->GetName());
+  am->FillNtupleIColumn(id, 4, post->GetStepStatus() == fAtRestDoItProc ? 1 : 0);
+  am->FillNtupleDColumn(id, 5, post->GetGlobalTime() / us);
+  am->FillNtupleDColumn(id, 6, x.x() / mm); am->FillNtupleDColumn(id, 7, x.y() / mm); am->FillNtupleDColumn(id, 8, x.z() / mm);
+  const double v[6] = {p.x() / MeV, p.y() / MeV, p.z() / MeV, s.x(), s.y(), s.z()};
+  for (int k = 0; k < 6; ++k) am->FillNtupleFColumn(id, 9 + k, static_cast<G4float>(v[k]));
+  am->FillNtupleIColumn(id, 15, daughter ? daughter->GetDefinition()->GetPDGEncoding() : 0);
+  const G4ThreeVector q = daughter ? daughter->GetMomentum() : G4ThreeVector();
+  const double w[4] = {q.x() / MeV, q.y() / MeV, q.z() / MeV, daughter ? daughter->GetKineticEnergy() / MeV : 0.0};
+  for (int k = 0; k < 4; ++k) am->FillNtupleFColumn(id, 16 + k, static_cast<G4float>(w[k]));
+  am->AddNtupleRow(id);
+  ++gDecays;
+}
 
 void SteppingAction::UserSteppingAction(const G4Step* step) {
   if (fTriggers) triggers::step(step);
+  if (fCfg.decayOut) {
+    const G4VProcess* proc = step->GetPostStepPoint()->GetProcessDefinedStep();
+    if (proc && proc->GetProcessType() == fDecay) RecordDecay(step);
+  }
   // A track that no longer moves would step forever: e.g. a ~0 eV electron in matter with a strong E field, which
   // gains from the field what it loses by ionisation and drifts by picometres per step. After kMaxZeroSteps
   // consecutive steps shorter than kZeroLength (in all, less than 10 um) it is killed and reported; normal tracks
@@ -314,7 +406,7 @@ void ActionInitialization::Build() const {
   auto* ev = new EventAction(fCfg);
   SetUserAction(ev);
   const bool trig = triggers::count() > 0;
-  SetUserAction(new SteppingAction(ev, trig));
+  SetUserAction(new SteppingAction(ev, trig, fCfg));
   if (trig) SetUserAction(new TriggerStacking());    // holds tracks back at decision times (Trigger.hh)
 }
 

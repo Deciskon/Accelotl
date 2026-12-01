@@ -261,12 +261,14 @@ G4VPhysicalVolume* DetectorConstruction::Construct() {
     if (total > 2) G4cout << "accrun: " << fToClose.size() << " meshes closed in " << total << " s (" << n << " threads)" << G4endl;
   }
 
+  // step limits: `physics stepmax` in every volume, a volume's own (finer) stepmax in that volume only.
+  // One logical volume per placement, so a limit never reaches another part (nor a daughter: Geant4 limits
+  // belong to the logical volume they are set on).
   G4UserLimits* limits = nullptr;
   const auto& phys = fP["physics"];
-  if (phys.has("stepmax")) {
-    limits = new G4UserLimits(phys["stepmax"].d() * mm);
-    worldLV->SetUserLimits(limits);
-  }
+  if (phys.has("stepmax")) limits = new G4UserLimits(phys["stepmax"].d() * mm);
+  if (w.has("stepmax")) worldLV->SetUserLimits(new G4UserLimits(w["stepmax"].d() * mm));
+  else if (limits) worldLV->SetUserLimits(limits);
   for (const auto& vd : fP["volumes"].arr) {
     PlacedVolume pv;
     pv.id = vd["id"].s();
@@ -289,7 +291,8 @@ G4VPhysicalVolume* DetectorConstruction::Construct() {
       pv.pos = m.rot * pos + m.pos;
     }
     pv.lv = new G4LogicalVolume(const_cast<G4VSolid*>(pv.solid), GetMaterial(vd["material"].s()), pv.id);
-    if (limits) pv.lv->SetUserLimits(limits);
+    if (vd.has("stepmax")) pv.lv->SetUserLimits(new G4UserLimits(vd["stepmax"].d() * mm));
+    else if (limits) pv.lv->SetUserLimits(limits);
     // G4PVPlacement with a G4Transform3D takes the OBJECT rotation (unlike the G4RotationMatrix* form)
     pv.pv = new G4PVPlacement(G4Transform3D(rot, pos), pv.lv, pv.id, mother, false, static_cast<G4int>(vd["detector_id"].i()), false);
     fPlaced.push_back(pv);

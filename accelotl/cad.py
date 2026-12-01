@@ -37,6 +37,20 @@ def file_digest(path):
     return h.hexdigest()
 
 
+def shape_digest(shape):
+    """A hash of a solid's exact B-rep in its own frame (OCCT's binary format, no mesh): identical digests mean
+    identical geometry. Take it before meshing: meshing changes the stored shape (same size, other bytes)."""
+    import tempfile
+    from OCP.BinTools import BinTools, BinTools_FormatVersion
+    fd, p = tempfile.mkstemp(suffix=".bin")
+    os.close(fd)
+    try:
+        BinTools.Write_s(shape, p, False, False, BinTools_FormatVersion.BinTools_FormatVersion_CURRENT)
+        return file_digest(p)
+    finally:
+        os.remove(p)
+
+
 # --------------------------------------------------------------------------- meshes
 
 class Mesh:

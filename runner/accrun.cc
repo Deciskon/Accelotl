@@ -1,14 +1,20 @@
 // accrun: the generic Geant4 program behind Accelotl. It reads a geometry package written by
 // `acc run` (geometry.json + meshes.bin), builds the geometry, optionally checks it, and simulates.
 //
-//   accrun PACKAGE_DIR [--events N] [--threads N] [--seed N] [--overlaps POINTS] [--overlap-tol MM]
+//   accrun PACKAGE_DIR [--events N] [--threads N] [--seed N] [--output DIR] [--tracks N]
+//                      [--event-offset N | --event ID] [--overlaps POINTS] [--overlap-tol MM]
 //                      [--dump FILE.json] [--gdml FILE.gdml] [--no-run]
 //   accrun PACKAGE_DIR --probe      field probe without Geant4: stdin lines "x y z t" (mm, ns) ->
 //                                   stdout "Bx By Bz Ex Ey Ez" (tesla, kV/mm); "#" lines are echoed
 //
-// Output (in the package's output directory): DetectorOutput.root (VirtualOutput and
-// DetectorOutput trees, docs/acc-format.md), tracks/ (trajectories of the first events, for the GUI),
-// overlaps.json, metadata.json. Needs no Python, OpenCASCADE or ROOT: it runs on the cluster as is.
+// Output (in the package's output directory, or --output DIR): DetectorOutput.root (VirtualOutput,
+// DetectorOutput, TriggerOutput, DecayOutput and SeedOutput trees, docs/acc-format.md), tracks/ (trajectories
+// of the first --tracks events, for the GUI), overlaps.json, metadata.json. Needs no Python, OpenCASCADE or
+// ROOT: it runs on the cluster as is.
+//
+// Every event is seeded from (run seed, EventID), so the results do not depend on the number of threads, a
+// large run can be split into jobs (--event-offset, same --seed) and any event can be re-simulated alone
+// (--event ID, same --seed): see eventSeeds in Actions.hh.
 #include "Actions.hh"
 #include "Checks.hh"
 #include "Detector.hh"
@@ -19,6 +25,7 @@
 #include "G4SpinDecayPhysics.hh"
 #include "G4SystemOfUnits.hh"
 
+#include "G4ParticleTable.hh"
 #include "G4PhysListFactory.hh"
 #include "G4RunManager.hh"
 #include "G4RunManagerFactory.hh"
@@ -41,15 +48,22 @@
 using namespace acc;
 
 static void usage() {
-  std::cerr << "usage: accrun PACKAGE_DIR [--events N] [--threads N] [--seed N] [--overlaps POINTS] [--overlap-tol MM]\n"
+  std::cerr << "usage: accrun PACKAGE_DIR [--events N] [--threads N] [--seed N] [--output DIR] [--tracks N]\n"
+               "                          [--event-offset N | --event ID] [--overlaps POINTS] [--overlap-tol MM]\n"
                "                          [--dump FILE.json] [--gdml FILE.gdml] [--no-run]\n"
+               "         --output DIR       write the results to DIR instead of the package's output directory\n"
+               "         --tracks N         trajectories of the first N events for the GUI (0: none)\n"
+               "         --event-offset N   start at the N-th event (gun: EventID N; beam file: its N-th particle);\n"
+               "                            jobs with the same --seed and consecutive offsets make up one run\n"
+               "         --event ID         re-simulate the event with this EventID alone, with all its trajectories\n"
                "       accrun PACKAGE_DIR --probe   (stdin: x y z t [mm ns] -> stdout: Bx By Bz [T] Ex Ey Ez [kV/mm])\n";
 }
 
 int main(int argc, char** argv) {
   if (argc < 2) { usage(); return 2; }
-  std::string dir = argv[1], dump, gdml;
-  long events = -1, threads = -1, overlapPoints = 0;
+  std::string dir = argv[1], dump, gdml, outDir;
+  long events = -1, threads = -1, overlapPoints = 0, tracks = -1, eventOffset = 0, replay = -1;
+  bool replaying = false;
   long long seed = -1;
   double overlapTol = 0.001;
   bool noRun = false, probe = false;
@@ -59,6 +73,10 @@ int main(int argc, char** argv) {
     if (a == "--events") events = std::stol(next());
     else if (a == "--threads") threads = std::stol(next());
     else if (a == "--seed") seed = std::stoll(next());
+    else if (a == "--output") outDir = next();
+    else if (a == "--tracks") tracks = std::stol(next());
+    else if (a == "--event-offset") eventOffset = std::stol(next());
+    else if (a == "--event") { replay = std::stol(next()); replaying = true; }
     else if (a == "--overlaps") overlapPoints = std::stol(next());
     else if (a == "--overlap-tol") overlapTol = std::stod(next());
     else if (a == "--dump") dump = next();
@@ -67,6 +85,8 @@ int main(int argc, char** argv) {
     else if (a == "--probe") probe = true;
     else { usage(); return 2; }
   }
+  if (replaying && eventOffset != 0) { std::cerr << "accrun: error: --event and --event-offset exclude each other" << std::endl; return 2; }
+  if (eventOffset < 0) { std::cerr << "accrun: error: --event-offset must be >= 0" << std::endl; return 2; }
   Package pkg;
   std::vector<BeamParticle> beam;
   RunConfig cfg;
@@ -110,18 +130,46 @@ int main(int argc, char** argv) {
     if (events < 0) events = run["events"].i();
     if (threads < 0) threads = run["threads"].i();
     if (seed < 0 && run.has("seed")) seed = static_cast<long long>(run["seed"].d());
-    cfg.outDir = pkg["output"]["dir"].s();
-    cfg.tracks = static_cast<int>(run["tracks"].d(20));
-    cfg.virtualOut = pkg["output"]["virtual"].truthy(true);
-    cfg.edepOut = pkg["output"]["edep"].truthy(true);
-    cfg.triggerOut = pkg["output"]["trigger"].truthy(true) && triggers::count() > 0;
-    cfg.format = pkg["output"]["format"].s("root");
+    const auto& out = pkg["output"];
+    cfg.outDir = outDir.empty() ? out["dir"].s() : outDir;
+    cfg.tracks = static_cast<int>(tracks >= 0 ? tracks : static_cast<long>(run["tracks"].d(20)));
+    cfg.virtualOut = out["virtual"].truthy(true);
+    cfg.edepOut = out["edep"].truthy(true);
+    cfg.triggerOut = out["trigger"].truthy(true) && triggers::count() > 0;
+    if (out.has("decays") && out["decays"].type == Json::Array)
+      for (const auto& n : out["decays"].arr) {
+        const std::string s = n.s();
+        if (s == "any") cfg.decayAny = true;
+        else if (s == "charged") cfg.decayCharged = true;
+        else cfg.decayNames.push_back(s);
+      }
+    cfg.decayOut = cfg.decayAny || cfg.decayCharged || !cfg.decayNames.empty();
+    cfg.seedOut = out["seeds"].truthy(false);
+    int nt = 0;                                    // ntuple ids, in the order RunAction creates them
+    if (cfg.virtualOut) cfg.idVirtual = nt++;
+    if (cfg.edepOut) cfg.idEdep = nt++;
+    if (cfg.triggerOut) cfg.idTrigger = nt++;
+    if (cfg.decayOut) cfg.idDecay = nt++;
+    if (cfg.seedOut) cfg.idSeed = nt++;
+    cfg.format = out["format"].s("root");
     const auto h = pkg["world"]["half"].vec();
     for (int i = 0; i < 3; ++i) cfg.worldHalf[i] = h[static_cast<std::size_t>(i)];
     std::filesystem::create_directories(cfg.outDir + "/tracks");   // emptied only when events are simulated (below)
     if (pkg["beam"]["type"].s("") == "file") {
       beam = loadBeamFile(pkg["beam"]);
       std::cout << "accrun: " << beam.size() << " particles in the beam file" << std::endl;
+      if (replaying) {                 // the line(s) with this EventID; their seeds are those of the run
+        std::vector<BeamParticle> keep;
+        for (const auto& q : beam) if (q.eventId == replay) keep.push_back(q);
+        if (keep.empty()) throw std::runtime_error("no particle with EventID " + std::to_string(replay) + " in the beam file");
+        beam.swap(keep);
+        events = static_cast<long>(beam.size());
+      } else if (eventOffset > 0) {
+        if (eventOffset >= static_cast<long>(beam.size()))
+          throw std::runtime_error("--event-offset " + std::to_string(eventOffset) + ": the beam file has only " + std::to_string(beam.size()) + " particles");
+        beam.erase(beam.begin(), beam.begin() + eventOffset);
+        std::cout << "accrun: starting at particle " << eventOffset << " of the beam file (EventID " << beam.front().eventId << ")" << std::endl;
+      }
       if (events > static_cast<long>(beam.size())) {
         std::cout << "accrun: only " << beam.size() << " particles: simulating " << beam.size() << " events, not " << events << std::endl;
         events = static_cast<long>(beam.size());
@@ -131,7 +179,16 @@ int main(int argc, char** argv) {
     std::cerr << "accrun: error: " << e.what() << std::endl;
     return 2;
   }
+  if (replaying) {
+    if (beam.empty()) { cfg.eventOffset = replay; events = 1; }    // the gun: EventID = event number
+    cfg.tracks = static_cast<int>(events);                         // a replay is for looking at: all trajectories
+    cfg.maxTracksPerEvent = 100000;
+    if (seed < 0) std::cout << "accrun: WARNING --event without --seed: a new random seed, not the original event" << std::endl;
+  } else {
+    cfg.eventOffset = eventOffset;
+  }
   if (seed < 0) seed = static_cast<long long>(std::random_device{}() & 0x7fffffff);
+  cfg.runSeed = seed;
 
   const auto type = threads > 1 ? G4RunManagerType::Default : G4RunManagerType::SerialOnly;
   G4RunManager* rm = G4RunManagerFactory::CreateRunManager(type);
@@ -150,7 +207,9 @@ int main(int argc, char** argv) {
     return 2;
   }
   phys->SetVerboseLevel(0);
-  if (pkg["physics"].has("stepmax")) phys->RegisterPhysics(new G4StepLimiterPhysics());
+  bool stepLimits = pkg["physics"].has("stepmax") || pkg["world"].has("stepmax");   // also a volume's own stepmax
+  for (const auto& v : pkg["volumes"].arr) stepLimits = stepLimits || v.has("stepmax");
+  if (stepLimits) phys->RegisterPhysics(new G4StepLimiterPhysics());   // charged particles
   const auto& sp = pkg["spin"];
   if ((sp.type == Json::Object) && sp["decay"].truthy(true)) phys->ReplacePhysics(new G4SpinDecayPhysics());   // muon decay with spin
   rm->SetUserInitialization(phys);
@@ -167,6 +226,11 @@ int main(int argc, char** argv) {
   }
   try {
     triggers::resolve();                 // particle names and volumes, now that both exist
+    for (const auto& n : cfg.decayNames) {
+      const G4ParticleDefinition* d = G4ParticleTable::GetParticleTable()->FindParticle(n);
+      if (!d) throw std::runtime_error("output decays: unknown particle '" + n + "' (a Geant4 particle name, 'any' or 'charged')");
+      cfg.decayDefs.push_back(d);
+    }
   } catch (const std::exception& e) {
     std::cerr << "accrun: error: " << e.what() << std::endl;
     return 2;
@@ -195,11 +259,13 @@ int main(int argc, char** argv) {
 
   double tRun = 0;
   if (!noRun && events > 0) {
-    G4Random::setTheSeed(seed);          // after the overlap check, which also draws random numbers
+    G4Random::setTheSeed(seed);          // (every event reseeds itself from seed and EventID, see eventSeeds)
     // the trajectories of this run replace the previous run's (a geometry check leaves them alone)
     for (const auto& f : std::filesystem::directory_iterator(cfg.outDir + "/tracks")) std::filesystem::remove(f.path());
     ui->ApplyCommand("/run/printProgress " + std::to_string(std::max(1L, events / 50)));
-    std::cout << "accrun: simulating " << events << " events with " << threads << " thread(s), seed " << seed << std::endl;
+    if (replaying) std::cout << "accrun: re-simulating EventID " << replay << " (" << events << " event(s)), seed " << seed << std::endl;
+    else std::cout << "accrun: simulating " << events << " events with " << threads << " thread(s), seed " << seed
+                   << (cfg.eventOffset ? ", from event " + std::to_string(cfg.eventOffset) : std::string()) << std::endl;
     const auto t1 = std::chrono::steady_clock::now();
     rm->BeamOn(static_cast<G4int>(events));
     tRun = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -208,6 +274,7 @@ int main(int argc, char** argv) {
       const auto& d = triggers::def(i);
       std::cout << "accrun: trigger " << d.name << ": armed in " << d.armed << " events, fired " << d.fired << ", vetoed " << d.vetoed << std::endl;
     }
+    if (cfg.decayOut) std::cout << "accrun: " << decaysRecorded() << " decays recorded" << std::endl;
     if (stuckTracksKilled() > 0)
       std::cout << "accrun: WARNING " << stuckTracksKilled() << " stuck track(s) killed after " << SteppingAction::kMaxZeroSteps
                 << " consecutive steps shorter than " << std::defaultfloat << SteppingAction::kZeroLength * 1e6 << " nm (see above)" << std::endl;
@@ -219,7 +286,10 @@ int main(int argc, char** argv) {
   md << std::setprecision(10) << "{\n  \"program\": \"accrun\",\n  \"geant4\": \"" << jsonEscape(G4Version) << "\",\n  \"package\": \"" << jsonEscape(dir)
      << "\",\n  \"source\": \"" << jsonEscape(pkg["source"]["acc"].s("")) << "\",\n  \"source_sha256\": \"" << pkg["source"]["sha256"].s("")
      << "\",\n  \"physics\": \"" << jsonEscape(listName) << "\",\n  \"events\": " << (noRun ? 0 : events) << ",\n  \"threads\": " << threads
-     << ",\n  \"seed\": " << seed << ",\n  \"geometry_seconds\": " << tGeom << ",\n  \"run_seconds\": " << tRun
+     << ",\n  \"seed\": " << seed << ",\n  \"seeding\": \"per event: SplitMix64(seed, EventID)\""
+     << ",\n  \"event_offset\": " << cfg.eventOffset << ",\n  \"replay_event\": " << (replaying ? std::to_string(replay) : std::string("null"))
+     << ",\n  \"tracks\": " << cfg.tracks << ",\n  \"decays_recorded\": " << decaysRecorded()
+     << ",\n  \"output\": \"" << jsonEscape(cfg.outDir) << "\"" << ",\n  \"geometry_seconds\": " << tGeom << ",\n  \"run_seconds\": " << tRun
      << ",\n  \"volumes\": " << det->Placed().size() << ",\n  \"facets_rejected\": " << rejected
      << ",\n  \"stuck_tracks_killed\": " << stuckTracksKilled()
      << ",\n  \"overlaps_above_tolerance\": " << overlapsAbove << ",\n  \"fields\": " << fields.size()

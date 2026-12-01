@@ -1,5 +1,6 @@
 """Command line: acc compile | gui | export  (python -m accelotl ...)"""
 import argparse
+import hashlib
 import os
 import sys
 import time
@@ -34,12 +35,23 @@ def main(argv=None):
     r.add_argument("file"); r.add_argument("params", nargs="*")
     r.add_argument("--events", type=int, help="override run events=")
     r.add_argument("--threads", type=int, help="override run threads=")
-    r.add_argument("--seed", type=int)
+    r.add_argument("--seed", type=int, help="override run seed= (every event is seeded from it and its EventID)")
+    r.add_argument("--tracks", type=int, metavar="N", help="trajectories of the first N events for the GUI (override run tracks=; 0: none)")
+    r.add_argument("--output", metavar="DIR", help="write the results here instead of output dir= (e.g. one directory per job)")
+    r.add_argument("--event-offset", type=int, default=0, metavar="N",
+                   help="start at the N-th event (gun: EventID N; beam file: its N-th particle). Jobs with the same --seed "
+                        "and consecutive offsets add up to one run, independent of the number of threads")
+    r.add_argument("--event", type=int, metavar="ID", help="re-simulate the event with this EventID alone, with all its trajectories, "
+                   "into <run>/replay_ID (the seed comes from the run's metadata.json unless --seed is given)")
     r.add_argument("--overlaps", type=int, default=0, metavar="POINTS", help="check overlaps with POINTS surface points per volume")
     r.add_argument("--overlap-tol", type=float, default=0.001, metavar="MM")
     r.add_argument("--check", action="store_true", help="build and check the geometry only (no events)")
     r.add_argument("--dump", metavar="FILE.json", help="write every placement as Geant4 built it")
     r.add_argument("--gdml", metavar="FILE.gdml", help="export the geometry as GDML (Geant4's writer)")
+    o = sub.add_parser("onshape", help="READ-ONLY checks against the Onshape document an import links to (cad=URL)")
+    o.add_argument("what", choices=("status", "materials", "volumes"))
+    o.add_argument("file"); o.add_argument("params", nargs="*")
+    o.add_argument("--import", dest="imp", metavar="NAME", help="the import to check (default: the first with an Onshape link)")
     e = sub.add_parser("export", help="export the geometry as it will be simulated")
     e.add_argument("file"); e.add_argument("params", nargs="*")
     e.add_argument("--format", choices=("step", "stl"), required=True)
@@ -72,9 +84,28 @@ def main(argv=None):
         for d in m.diagnostics:
             if d.severity == "error":
                 print(f"{a.file}:{d.line}:{d.col}: error: {d.message}")
+        if a.event is not None and (a.check or a.event_offset):
+            sys.exit("--event re-simulates one event: not with --check or --event-offset")
         pkg, out = package.write_package(m, path, text, need_beam=not a.check)
-        cmd = runner.command(pkg, a.events, a.threads, a.overlaps or (1000 if a.check else 0), a.overlap_tol, a.dump, a.gdml, a.check, a.seed)
-        total = a.events if a.events is not None else (m.run or {}).get("events", 1000)
+        if a.output:
+            out = os.path.abspath(a.output)
+        seed, dest = a.seed, (out if a.output else None)
+        if a.event is not None:
+            try:
+                run_seed, dest, md = runner.replay_source(out, a.event)
+            except ValueError as e:
+                if a.seed is None:
+                    sys.exit(f"--event: {e}")
+                run_seed, dest, md = a.seed, os.path.join(out, f"replay_{a.event}"), {}
+            if md.get("source_sha256") and md["source_sha256"] != hashlib.sha256(text.encode()).hexdigest():
+                print("WARNING: the .acc file changed since that run: the replay simulates the CURRENT model")
+            seed = a.seed if a.seed is not None else run_seed
+        if dest:
+            os.makedirs(dest, exist_ok=True)
+        cmd = runner.command(pkg, a.events, a.threads, a.overlaps or (1000 if a.check else 0), a.overlap_tol, a.dump, a.gdml, a.check, seed,
+                             output=dest, tracks=a.tracks, event_offset=a.event_offset, event=a.event)
+        out = dest or out
+        total = 1 if a.event is not None else a.events if a.events is not None else (m.run or {}).get("events", 1000)
         def prog(n):
             print(f"\r  event {n} / {total}", end="", flush=True)
         rc = runner.run(cmd, on_line=lambda l: print(("\n" if l.startswith("accrun: done") else "") + l), on_progress=prog)
@@ -87,6 +118,40 @@ def main(argv=None):
             print(f"overlaps: {len(deep)} pairs deeper than {ov['tolerance_mm']} mm" + "".join(
                 f"\n  {o['depth_mm']:.4f} mm  {o['a']}  <->  {o['b']}" for o in deep[:15]))
         print(f"output: {out}")
+        return 0
+    if a.cmd == "onshape":
+        import json as _json
+        from . import materials, onshape
+        from .server import App
+        cfg = App.config(None)
+        imp = a.imp or next((i["id"] for i in m.imports if onshape.parse_link(i.get("cad"))), None)
+        if imp is None:
+            sys.exit("no import with an Onshape link (cad=https://cad.onshape.com/documents/...)")
+        try:
+            _, link = onshape.link_of(m, imp)
+            client = onshape.Client(link["base"], onshape.credentials(cfg))
+            if a.what == "status":
+                r = onshape.status_report(m, imp, client)
+                print(f"{imp}: Onshape microversion {r['microversion']}, recorded cadv={r['recorded']}: "
+                      + {True: "CHANGED in Onshape since", False: "unchanged", None: "no recorded state (set cadv=)"}[r["changed"]])
+                for v in r["versions"]:
+                    print(f"  version {v['name']} ({v['created']})")
+            elif a.what == "materials":
+                r = onshape.materials_report(m, imp, client, materials.nist())
+                for row in r["rows"]:
+                    print(f"  {row['id']:60s} {row['material'] or '—':28s} -> {row['proposal'] or '—':24s} {row['note']}")
+                print(f"{r['summary']['found']} of {r['summary']['parts']} parts found in Onshape; {r['summary']['proposals']} material changes proposed "
+                      f"(apply them from the GUI's CAD tab, as reviewed edits)")
+            else:
+                r = onshape.volume_report(m, imp, client)
+                for row in r["rows"]:
+                    if row["onshape_mm3"]:
+                        print(f"  {row['id']:60s} Onshape {row['onshape_mm3']:14.4f} mm3  B-rep {row['brep_rel']:+.2e}  mesh {row['mesh_rel']:+.2e}")
+                    else:
+                        print(f"  {row['id']:60s} not found in Onshape")
+                print(_json.dumps(r["summary"]))
+        except onshape.OnshapeError as e:
+            sys.exit(f"onshape: {e}")
         return 0
     if a.cmd == "export":
         from .exports import export

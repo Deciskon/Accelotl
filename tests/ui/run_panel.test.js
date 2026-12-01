@@ -87,6 +87,21 @@ const errors = [];
     await until(() => /geometry check: (done|failed)/.test($("runState").textContent), 120000, "check after the run");
     const st2 = await (await w.fetch("/api/job?tracks=1", { headers: { "X-Accelotl-Token": w.ACCELOTL_TOKEN } })).json().catch(() => ({}));
     step("a geometry check keeps the run's tracks", D.J.data.length === nData && nData > 0 && (st2.tracks || []).length > 0, `${D.J.data.length} trajectories, ${(st2.tracks || []).length} on disk`);
+    // ---- replay one event of the run: the same event again (same seed), with all its trajectories
+    step("the run can replay its events", !$("replayRow").hidden && !$("replayBtn").disabled);
+    $("trkEvent").value = $("trkEvent").options[2].value; $("trkEvent").dispatchEvent(new w.Event("change"));
+    const evId = +$("replayEvent").value, sig = d => `${d.track} ${d.pdg} ${Array.from(d.geometry.attributes.position.array.slice(0, 30)).join(",")}`;
+    const before = D.J.data.filter(d => d.input === evId).map(sig).sort();
+    step("picking an event fills in its EventID", $("replayEvent").value !== "" && before.length > 0, `EventID ${evId}: ${before.length} trajectories in the run`);
+    $("replayBtn").click();
+    await until(() => /replay of EventID \d+: (done|failed)/.test($("runState").textContent), 120000, "replay");
+    await until(() => !$("backToRun").hidden, 10000, "replay tracks");
+    const after = D.J.data.map(sig).sort();
+    step("replay: exactly the same event", $("runState").textContent === `replay of EventID ${evId}: done` && D.J.data.every(d => d.input === evId) && JSON.stringify(after) === JSON.stringify(before),
+         `${after.length} trajectories · ${$("runInfo").textContent.split("\n")[0]}`);
+    $("backToRun").click();
+    await until(() => $("backToRun").hidden, 10000, "back to the run");
+    step("back to the run: its trajectories again", D.J.data.length === nData && !$("replayRow").hidden, `${D.J.data.length} trajectories`);
     // ---- fields: list, outlines, probe, profile
     const rowsF = w.document.querySelectorAll("#fieldList .it");
     step("fields listed and outlined", !$("fieldsBox").hidden && rowsF.length === 2 && D.F.group.children.length === 4, [...rowsF].map(r => r.textContent).join(" | "));

@@ -14,6 +14,7 @@ struct BeamParticle {      // one line of a BLTrackFile
   double x, y, z, px, py, pz, t;
   int pdg;
   long eventId;
+  int repeat;            // earlier lines with the same EventID (0 when EventIDs are unique): part of the event's seed
   double sx, sy, sz;
   bool hasSpin;
 };

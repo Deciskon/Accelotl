@@ -17,7 +17,7 @@ import traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-from . import compiler, edits, exports, materials, package, runner
+from . import cad, compiler, edits, exports, materials, package, runner
 
 UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui")
 
@@ -105,7 +105,21 @@ def start_job(app, kind, req):
         text, _ = app.read()
         log = deque(maxlen=300)
         job = {"state": "running", "kind": kind, "progress": 0, "total": 0, "log": log, "started": time.time(), "out": None, "returncode": None}
-        if kind != "build":
+        if kind == "replay":
+            # one event of the last run, again, with all its trajectories: same seed, into <run>/replay_<EventID>
+            m, sc = app.compile(text)
+            pkg, run_out = package.write_package(m, app.path, text)
+            event = int(req["event"])
+            seed, out, md = runner.replay_source(run_out, event)
+            cmd = runner.command(pkg, None, 1, 0, None, None, None, False, seed, output=out, event=event)
+            job.update(total=1, out=out, cmd=cmd, points=0, event=event, run_out=run_out, seed=seed)
+            if md.get("source_sha256") != hashlib.sha256(text.encode()).hexdigest():
+                job["warning"] = "the .acc file changed since that run: the replay simulates the current model"
+            os.makedirs(out, exist_ok=True)
+            for f in os.listdir(out):
+                if f == "metadata.json" or f.startswith("DetectorOutput"):
+                    os.remove(os.path.join(out, f))
+        elif kind != "build":
             m, sc = app.compile(text)
             pkg, out = package.write_package(m, app.path, text, need_beam=(kind == "run"))
             events = int(req.get("events") or (m.run or {}).get("events", 1000)) if kind == "run" else 0
@@ -140,11 +154,64 @@ def start_job(app, kind, req):
     return job
 
 
+UPLOAD_TYPES = {".step": "step", ".stp": "step", ".stl": "stl", ".gdml": "gdml"}
+
+
+def upload(app, name, stream, size):
+    """A CAD file dropped onto the GUI -> saved as <acc dir>/imports/<name> (never over an existing file)."""
+    import re
+    base = os.path.basename(name.replace("\\", "/"))
+    stem, ext = os.path.splitext(base)
+    if ext.lower() not in UPLOAD_TYPES:
+        raise ValueError(f"{base}: only STEP (.step, .stp), STL and GDML files can be imported")
+    if size <= 0 or size > 4 << 30:
+        raise ValueError(f"{base}: empty or larger than 4 GB")
+    stem = re.sub(r"[^\w.\- ]+", "_", stem).strip() or "part"
+    d = os.path.join(app.dir, "imports")
+    os.makedirs(d, exist_ok=True)
+    fn, k = stem + ext.lower(), 1
+    while os.path.exists(os.path.join(d, fn)):
+        k += 1
+        fn = f"{stem}-{k}{ext.lower()}"
+    tmp = os.path.join(d, "." + fn + ".part")
+    left = size
+    with open(tmp, "wb") as f:
+        while left > 0:
+            chunk = stream.read(min(left, 1 << 20))
+            if not chunk:
+                break
+            f.write(chunk)
+            left -= len(chunk)
+    if left:
+        os.remove(tmp)
+        raise ValueError(f"{base}: the upload stopped after {size - left} of {size} bytes")
+    os.replace(tmp, os.path.join(d, fn))
+    fmt_ = UPLOAD_TYPES[ext.lower()]
+    m = app.last_saved_model
+    taken = {i["id"] for i in (m.imports if m else [])}
+    ident, k = cad._sanitize(stem), 1
+    while ident in taken:
+        k += 1
+        ident = f"{cad._sanitize(stem)}{k}"
+    same = [i["id"] for i in (m.imports if m else []) if i["format"] == fmt_]
+    return {"path": "imports/" + fn, "format": fmt_, "name": ident, "size": size, "same_format_imports": same}
+
+
+def run_tracks(app):
+    """the last run on disk (not a replay): its trajectories and record"""
+    if app.last_saved_model is None:
+        return {"tracks": []}
+    d = package.output_dir(app.last_saved_model, app.path)
+    return {"out": d, "tracks": runner.read_tracks(d), "metadata": runner.read_json(os.path.join(d, "metadata.json"))}
+
+
 def job_status(app, with_tracks=False):
     j = app.job
     out = {k: v for k, v in j.items() if k not in ("log", "cmd")}
     out["log"] = list(j.get("log", []))[-40:]
     out["accrun"] = bool(runner.accrun_path())
+    if app.last_saved_model is not None:             # the last run's record (a replay needs its seed)
+        out["run"] = runner.read_json(os.path.join(package.output_dir(app.last_saved_model, app.path), "metadata.json"))
     if j.get("state") == "idle" and app.last_saved_model is not None:
         # nothing run since the server started: offer the last run on disk (its trajectories and record)
         d = package.output_dir(app.last_saved_model, app.path)
@@ -239,9 +306,12 @@ def make_handler(app):
                     m, sc = app.compile(text)
                     app.last_saved_model = m
                     return self._send(200, {"path": app.path, "text": text, "mtime": mtime, "scene": _scene_for(sc, []),
-                                            "config": {"cad_command": app.config().get("cad_command"), "accrun": bool(runner.accrun_path())},
+                                            "config": {"cad_command": app.config().get("cad_command"), "accrun": bool(runner.accrun_path()),
+                                                       "onshape_keys": bool(__import__("accelotl.onshape", fromlist=["x"]).credentials(app.config()))},
                                             "job": job_status(app)})
                 if u.path == "/api/job":
+                    if parse_qs(u.query).get("tracks") == ["run"]:          # back from a replay to the run
+                        return self._send(200, run_tracks(app))
                     return self._send(200, job_status(app, with_tracks=parse_qs(u.query).get("tracks") == ["1"]))
                 if u.path == "/api/poll":
                     mtime = os.stat(app.path).st_mtime
@@ -280,6 +350,9 @@ def make_handler(app):
             if self.headers.get("X-Accelotl-Token") != app.token:
                 return self._err(403, "missing or wrong session token")
             try:
+                if urlparse(self.path).path == "/api/upload":      # a dropped CAD file: raw bytes, not JSON
+                    return self._send(200, upload(app, parse_qs(urlparse(self.path).query).get("name", [""])[0],
+                                                  self.rfile, int(self.headers.get("Content-Length", "0"))))
                 n = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(n) or b"{}")
                 u = urlparse(self.path).path
@@ -317,17 +390,27 @@ def make_handler(app):
                     return self._send(200, {"ok": True})
                 if u == "/api/measure":
                     from . import measure
-                    m, sc = app.compile(req["text"])
+                    text = req["text"]
+                    if req.get("ops"):          # parts that pending edits add (previews in the GUI) exist only with them
+                        m0, sc0 = app.compile(text)
+                        text, _ = edits.apply_ops(text, req["ops"], {p["id"]: p for p in sc0["placements"]}, m0.params)
+                    m, sc = app.compile(text)
                     p, shape, T = measure.shape_and_transform(m, req["part"], req["rotation"], req["position"])
                     if shape is None:
                         return self._send(200, {"exact": False})
                     with app.lock:     # OCCT objects are shared with the compiler cache
                         if req.get("what") == "dims":
                             return self._send(200, {"exact": True, "world_bounds": measure.dimensions(shape, T)})
+                        if req.get("what") == "feature":          # a mate feature (plane, axis, point) at a click
+                            from . import mates
+                            f = measure.feature(shape, T, req["point"], float(req.get("snap_mm", 0)))
+                            return self._send(200, {"exact": True, "feature": mates.feature_from_measure(f, bool(req.get("snap")))})
                         return self._send(200, dict(measure.feature(shape, T, req["point"], float(req.get("snap_mm", 0))) or {}, exact=True))
-                if u == "/api/job":          # {kind: run | check | build, events?, threads?, overlaps?}
-                    if req.get("kind") not in ("run", "check", "build"):
-                        return self._err(400, "kind: run, check or build")
+                if u == "/api/job":          # {kind: run | check | build | replay, events?, threads?, overlaps?, event? (replay)}
+                    if req.get("kind") not in ("run", "check", "build", "replay"):
+                        return self._err(400, "kind: run, check, build or replay")
+                    if req["kind"] == "replay" and not isinstance(req.get("event"), int):
+                        return self._err(400, "replay: event (an EventID) must be an integer")
                     try:
                         start_job(app, req["kind"], req)
                     except ValueError as e:
@@ -352,6 +435,40 @@ def make_handler(app):
                         app.job["stopped"] = True
                         p.terminate()
                     return self._send(200, job_status(app))
+                if u == "/api/mate":          # {moving, target: features, gap, flip} -> the rigid motion of the moving part
+                    from . import mates
+                    try:
+                        return self._send(200, mates.solve(req["moving"], req["target"], float(req.get("gap") or 0), bool(req.get("flip"))))
+                    except ValueError as e:
+                        return self._err(400, str(e))
+                if u == "/api/preview-part":  # {text, op: add_part} -> the new part as the scene will show it (or why not)
+                    m0, sc0 = app.compile(req["text"])
+                    idx = {p["id"]: p for p in sc0["placements"]}
+                    after, _ = edits.apply_ops(req["text"], [req["op"]], idx, m0.params)
+                    m, sc = app.compile(after)
+                    name = req["op"]["name"]
+                    pl = next((p for p in sc["placements"] if p["id"] == name), None)
+                    errs = [d.message for d in m.diagnostics if d.severity == "error" and (pl is None or d.line == pl["line"])]
+                    if pl is None or errs:
+                        return self._err(400, "; ".join(errs[:3]) or f"{name} could not be built")
+                    return self._send(200, {"placement": pl, "solids": {pl["solid"]: sc["solids"][pl["solid"]]}})
+                if u == "/api/onshape":      # {import, what: status | materials | volumes}: READ-ONLY requests to Onshape
+                    from . import onshape
+                    text, _ = app.read()
+                    m, sc = app.compile(text)
+                    try:
+                        _, link = onshape.link_of(m, req["import"])
+                        client = onshape.Client(link["base"], onshape.credentials(app.config()))
+                        what = req.get("what")
+                        if what == "status":
+                            return self._send(200, onshape.status_report(m, req["import"], client))
+                        if what == "materials":
+                            return self._send(200, onshape.materials_report(m, req["import"], client, materials.nist()))
+                        if what == "volumes":
+                            return self._send(200, onshape.volume_report(m, req["import"], client))
+                        return self._err(400, "what: status, materials or volumes")
+                    except onshape.OnshapeError as e:
+                        return self._err(400, str(e))
                 if u == "/api/export":
                     text = req.get("text") or app.read()[0]
                     m, sc = app.compile(text)
@@ -372,7 +489,7 @@ def make_handler(app):
                 return self._err(404, "not found")
             except Conflict as e:
                 return self._err(409, str(e))
-            except edits.EditError as e:
+            except (edits.EditError, ValueError) as e:
                 return self._err(400, str(e))
             except Exception as e:
                 traceback.print_exc()

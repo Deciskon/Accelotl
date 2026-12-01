@@ -1,5 +1,6 @@
 #include "Package.hh"
 
+#include <unordered_map>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -39,6 +40,7 @@ std::vector<BeamParticle> loadBeamFile(const Json& beam) {
   std::vector<BeamParticle> out;
   std::string line;
   int lineNo = 0;
+  std::unordered_map<long, int> seen;    // EventID -> lines so far
   while (std::getline(in, line)) {
     ++lineNo;
     if (lineNo <= 3 && !line.empty() && line[0] == '#') {   // a unit line: "#cm cm cm MeV/c ..."
@@ -60,6 +62,7 @@ std::vector<BeamParticle> loadBeamFile(const Json& beam) {
     b.eventId = static_cast<long>(v[8]);
     b.hasSpin = v.size() == 15;
     if (b.hasSpin) { b.sx = v[12]; b.sy = v[13]; b.sz = v[14]; }
+    b.repeat = seen[b.eventId]++;
     if (hasFirst && b.eventId < first) continue;
     if (hasLast && b.eventId > last) continue;
     place(b.x, b.y, b.z, T);

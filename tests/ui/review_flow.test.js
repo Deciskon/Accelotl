@@ -110,6 +110,34 @@ const errors = [], logs = [];
     w.document.querySelector('.tabs button[data-tab="cad"]').click();
     await sleep(50);
     step("CAD tab table", $("impTable").querySelectorAll("tr").length === 2, $("impTable").querySelectorAll("tr")[1].textContent.replace(/\s+/g, " ").slice(0, 160));
+    // step limit from the part's menu: a pending stepmax= edit, kept in the code, shown in the part's info
+    w.document.querySelector('.tabs button[data-tab="sim"]').click();
+    await sleep(50);
+    const plateRow2 = [...w.document.querySelectorAll("#list .it")].find(r => r.title === "plate");
+    plateRow2.dispatchEvent(new w.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 420, clientY: 260 }));
+    step("the menu shows the step limit (none set)", !$("ctx").hidden && $("selStep").value === "" && /none/.test($("selStep").placeholder), $("selStep").placeholder);
+    $("selStep").value = "-1"; $("selStep").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter" }));
+    await sleep(50);
+    step("a step limit <= 0 is refused", $("banner").hidden && /step limit/.test($("toast").textContent), $("toast").textContent);
+    $("selStep").value = "0.05"; $("selStep").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter" }));
+    await sleep(50);
+    step("step limit: a pending change", !$("banner").hidden && $("bannerText").textContent.startsWith("1 change") && $("selStep").classList.contains("pending"), $("bannerText").textContent);
+    $("bannerReview").click();
+    await until(() => !$("diffView").hidden);
+    $("keepAll").click();
+    await until(() => $("banner").hidden, 30000);
+    await sleep(300);
+    const pl = Dd.S.scene.placements.find(p => p.id === "plate");
+    // the read-only Onshape link: buttons on an import with an Onshape cad= link; without keys it says so
+    w.document.querySelector('.tabs button[data-tab="cad"]').click();
+    await sleep(50);
+    const osBtn = $("impTable").querySelector('button[data-act="os-status"]');
+    step("Onshape buttons on an import with an Onshape link", !!osBtn && !!$("impTable").querySelector('button[data-act="os-materials"]') && !!$("impTable").querySelector('button[data-act="os-volumes"]'));
+    osBtn.click();
+    await until(() => !$("onshapeBox").hidden && !/asking Onshape/.test($("onshapeText").textContent), 20000, "onshape");
+    step("without API keys: the Onshape card says how to set them", /no Onshape API keys/.test($("onshapeText").textContent), $("onshapeText").textContent.slice(0, 80));
+    step("kept as stepmax= on the part; its info shows the limit", /part plate .*stepmax=0\.05/.test($("code").value) && pl.stepmax === 0.05 && pl.info.includes("step limit 0.05 mm (its own)"),
+         $("code").value.split("\n").find(l => l.startsWith("part plate")));
   } catch (e) { errors.push("test: " + e.stack); }
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no runtime errors");
   process.exit(errors.length ? 1 : 0);

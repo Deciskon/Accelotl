@@ -84,7 +84,7 @@
     (function animate(now) {
       requestAnimationFrame(animate); stepFlight(now || 0); controls.update(); sectionFrame(); measureFrame(); renderer.render(scene, camera);
     })();
-    bindViewEvents();
+    bindViewEvents(); bindEditEvents();
   }
   const colors = () => ({ fg: css("--fg"), muted: css("--muted"), accent: css("--accent"), plane: css("--plane"), beam: css("--beam"), edge: css("--edge") });
   function applyTheme() { if (V.scene3) V.scene3.background = new THREE.Color(css("--bg")); }
@@ -129,6 +129,7 @@
     V.items = new Map(V.built.items.filter(it => it.p.id !== undefined).map(it => [it.p.id, it]));
     for (const it of V.built.items) if (it.mesh.geometry && !it.marker && !it.mesh.geometry.boundingBox) it.mesh.geometry.computeBoundingBox();
     for (const op of S.pending) if (op.op === "move" && V.items.has(op.target)) setItemMatrix(V.items.get(op.target), matrixOf(op.rotation, op.position));
+    E.built = null; rebuildGhosts(); refreshPreviews();
     attachSection();
     for (const id of [...S.sel]) if (!V.items.has(id)) S.sel.delete(id);
     if (S.primary && !V.items.has(S.primary)) S.primary = S.sel.size ? [...S.sel].pop() : null;
@@ -145,6 +146,7 @@
   let edgesOn = true, xray = false, xrayOpacity = 0.25;
   const isVisible = p => {
     const excluded = !effective(p, "enabled");
+    if (pendingRemoved(p.id)) return false;
     return (shown[p.group] !== false) && (!S.isolated || S.isolated.has(p.id)) && (S.showHidden || !S.hidden.has(p.id)) && (S.showHidden || !excluded || S.sel.has(p.id));
   };
   function applyVisibility() {
@@ -376,7 +378,7 @@
     pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
     raycaster.setFromCamera(pointer, V.camera);
     const targets = [];
-    V.built.group.traverse(o => { if (o.isMesh && o.userData.item && o.visible && (!o.parent || o.parent.visible)) targets.push(o); });
+    for (const grp of [V.built.group, E.built && E.built.group]) if (grp) grp.traverse(o => { if (o.isMesh && o.userData.item && o.visible && (!o.parent || o.parent.visible)) targets.push(o); });
     return raycaster.intersectObjects(targets, false).find(h => h.object.userData.item && !clippedAway(h.point) && (!filter || filter(h)));
   }
   let hoverQueued = null, hoverScheduled = false;   // one raycast per frame at most (CAD meshes are large)
@@ -405,9 +407,10 @@
     let down = null;
     canvas.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
     canvas.addEventListener("click", e => {
-      if (section.justDragged || G.justDragged || !down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+      if (section.justDragged || G.justDragged || E.justDragged || !down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
       const hit = pick(e), it = realItem(hit ? hit.object.userData.item : null);
       if (MZ.mode) { measureClick(e, hit, it); return; }
+      if (E.on && E.tool === "mate") { cancelLater(); mateClick(e, hit, it); return; }
       if (e.ctrlKey && e.shiftKey) {               // material: of the whole selection if the part is in it
         if (!it) return;
         cancelLater();
@@ -579,6 +582,7 @@
   // the right-click menu: a part's properties (material, colour, placement, …) and the actions, or on empty space
   // only the section view; from the 3D view or the parts list
   function openMenu(x, y, item, inView) {
+    if (item && item.ghost) { toast(`${item.p.id} is new (pending): drag or mate it now; its properties after you keep it`); item = null; }
     V.menuItem = item; V.menuInView = !!inView;
     if (item && !S.sel.has(item.p.id)) selectOnly(item.p.id, true);
     if (!inView && item) V.menuPoint = new THREE.Box3().setFromObject(item.mesh).getCenter(new THREE.Vector3());
@@ -665,11 +669,344 @@
     if (!G.items.length || !G.P0) return;
     G.dragging = false;
     const ops = [];
-    G.items.forEach((it, k) => { if (!it.mesh.matrix.equals(G.M0s[k])) ops.push(Object.assign({ op: "move", target: it.p.id }, matToOp(it.mesh.matrix))); });
+    G.items.forEach((it, k) => { if (!it.mesh.matrix.equals(G.M0s[k])) ops.push(moveOpFor(it, it.mesh.matrix)); });
     G.P0 = null;
     G.justDragged = true; setTimeout(() => { G.justDragged = false; }, 0);
     if (ops.length) queueOps(ops);
   }
+
+  // ============================================================ edit mode: drag, mates, new parts, files, undo
+  // Every action is a pending edit (reviewed in the Code tab before it is written), so undo/redo work on the list
+  // of pending edits. New parts are shown as previews ("ghosts", built by the server from the edit) until kept.
+  const E = { on: false, tool: "drag", cand: null, drag: null, mate: null, undo: [], redo: [], ghosts: new Map(), built: null, group: null, justDragged: false, axis: null, drop: null };
+  const GHOST_OPS = ["add_part", "duplicate_part"];
+  const snapshot = () => JSON.parse(JSON.stringify(S.pending));
+  function pushHistory() { E.undo.push(snapshot()); if (E.undo.length > 300) E.undo.shift(); E.redo = []; updateEditButtons(); }
+  function clearHistory() { E.undo = []; E.redo = []; updateEditButtons(); }
+  function updateEditButtons() { $("editUndo").disabled = !E.undo.length; $("editRedo").disabled = !E.redo.length; }
+  function undo() { if (!E.undo.length) { toast("nothing to undo"); return; } E.redo.push(snapshot()); S.pending = E.undo.pop(); afterHistory(); }
+  function redo() { if (!E.redo.length) { toast("nothing to redo"); return; } E.undo.push(snapshot()); S.pending = E.redo.pop(); afterHistory(); }
+  function afterHistory() { S.proposal = null; refreshPreviews(); syncGhosts(); updatePendingUI(); recolor(); applyVisibility(); showSelected(); updateEditButtons(); }
+  // every part where its pending edits (or the file) put it
+  function refreshPreviews() {
+    for (const it of V.items.values()) {
+      if (it.ghost || it.marker) continue;
+      const op = [...S.pending].reverse().find(o => o.op === "move" && o.target === it.p.id);
+      setItemMatrix(it, op ? matrixOf(op.rotation, op.position) : matrixOf(it.p.rotation, it.p.position));
+    }
+    for (const [name, g] of E.ghosts) { const op = ghostOp(name), it = V.items.get(name); if (op && it && op.position) setItemMatrix(it, matrixOf(op.rotation || g.placement.rotation, op.position)); }
+  }
+  const ghostOp = name => S.pending.find(o => GHOST_OPS.includes(o.op) && o.name === name);
+  const pendingRemoved = id => S.pending.some(o => o.op === "remove_part" && o.target === id);
+  // previews of the parts that pending edits add: the server builds each from its edit (exactly as keeping would)
+  async function syncGhosts() {
+    const want = S.pending.filter(o => GHOST_OPS.includes(o.op));
+    let changed = false;
+    for (const name of [...E.ghosts.keys()]) if (!want.some(o => o.name === name)) { E.ghosts.delete(name); changed = true; }
+    for (const op of want) {
+      const g = E.ghosts.get(op.name), key = JSON.stringify(Object.assign({}, op, { position: null, rotation: null }));
+      if (g && g.key === key) continue;
+      try {
+        const r = await api("/api/preview-part", { text: S.saved, op });
+        Object.assign(S.solids, r.solids);
+        E.ghosts.set(op.name, { key, placement: Object.assign(r.placement, { ghost: true }) });
+        changed = true;
+      } catch (err) {
+        toast(`${op.name}: ${err.message}`, true);
+        S.pending = S.pending.filter(o => o !== op); updatePendingUI();
+      }
+    }
+    if (changed) rebuildGhosts();
+    refreshPreviews();
+  }
+  function rebuildGhosts() {
+    if (E.built) {
+      V.scene3.remove(E.built.group);
+      for (const it of E.built.items) { if (V.items.get(it.p.id) === it) V.items.delete(it.p.id); if (it.mesh && it.mesh.material) it.mesh.material.dispose(); if (it.edges) it.edges.material.dispose(); }
+      E.built = null;
+    }
+    if (!E.ghosts.size || !S.scene) return;
+    const placements = [...E.ghosts.values()].map(g => g.placement);
+    E.built = G4BL.build(Object.assign({}, S.scene, { placements, solids: S.solids, beams: [], fields: [] }), THREE, { colors: colors(), cache: V.geomCache });
+    V.scene3.add(E.built.group);
+    for (const it of E.built.items) {
+      if (it.p.id === undefined || it.marker) continue;
+      it.ghost = true; V.items.set(it.p.id, it);
+      if (it.mesh.geometry && !it.mesh.geometry.boundingBox) it.mesh.geometry.computeBoundingBox();
+      G4BL.setOpacity(THREE, it, 0.7);
+    }
+  }
+  function clearGhosts() { E.ghosts.clear(); rebuildGhosts(); }
+  // a move of a part: a "move" edit, or for a new part (ghost) its add/duplicate edit with the new placement
+  function moveOpFor(it, M) {
+    const t = matToOp(M);
+    if (!it.ghost) return Object.assign({ op: "move", target: it.p.id }, t);
+    return Object.assign({}, ghostOp(it.p.id), t);
+  }
+  function setEditMode(on) {
+    E.on = on;
+    $("editBtn").setAttribute("aria-pressed", on); $("editbar").hidden = !on; $("view").classList.toggle("editing", on);
+    if (!on) { cancelDrag(); endMate(); }
+    if (on && MZ.mode) setMeasureMode(null);
+    updateEditButtons();
+  }
+  function setEditTool(t) {
+    E.tool = t; endMate();
+    for (const b of document.querySelectorAll("#editTools button")) b.setAttribute("aria-pressed", b.dataset.t === t);
+    $("editInfo").textContent = t === "mate" ? "click a face, axis or (Shift) circular edge of the part to move" : "";
+  }
+  $("editBtn").addEventListener("click", () => setEditMode(!E.on));
+  for (const b of document.querySelectorAll("#editTools button")) b.addEventListener("click", () => setEditTool(b.dataset.t));
+  $("editUndo").addEventListener("click", undo); $("editRedo").addEventListener("click", redo);
+  const grid = () => +$("editGrid").value;
+  const snapTo = (x, g) => g ? Math.round(x / g) * g : x;
+  function rayAt(e) {
+    const r = $("c").getBoundingClientRect();
+    pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    raycaster.setFromCamera(pointer, V.camera); return raycaster.ray.clone();
+  }
+
+  // ---- drag (in the view plane through the grabbed point; X/Y/Z held: along that global axis)
+  function bindEditEvents() {
+    const view = $("view");
+    view.addEventListener("pointerdown", e => {              // capture: before the orbit controls see it
+      if (!E.on || E.tool !== "drag" || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || MZ.mode || (V.tc && V.tc.dragging)) return;
+      if (e.target !== $("c")) return;
+      const hit = pick(e), it = realItem(hit ? hit.object.userData.item : null);
+      if (!it) return;
+      V.controls.enabled = false;
+      E.cand = { it, x: e.clientX, y: e.clientY, point: hit.point.clone() };
+    }, true);
+    window.addEventListener("pointermove", e => {
+      if (!E.cand) return;
+      if (!E.drag) {
+        if (Math.hypot(e.clientX - E.cand.x, e.clientY - E.cand.y) < 4) return;
+        const it = E.cand.it;
+        if (!S.sel.has(it.p.id)) selectOnly(it.p.id, true);
+        const its = selItems();
+        E.drag = { items: its, M0s: its.map(x => x.mesh.matrix.clone()), start: E.cand.point.clone(),
+                   plane: new THREE.Plane().setFromNormalAndCoplanarPoint(V.camera.getWorldDirection(new THREE.Vector3()), E.cand.point), d: new THREE.Vector3() };
+        $("view").classList.add("dragging"); $("info").hidden = true;
+      }
+      dragTo(e);
+    });
+    window.addEventListener("pointerup", () => {
+      if (!E.cand) return;
+      const d = E.drag; E.cand = null; V.controls.enabled = true; $("view").classList.remove("dragging");
+      if (!d) return;
+      E.drag = null; E.justDragged = true; setTimeout(() => { E.justDragged = false; }, 0);
+      if (d.d.lengthSq() === 0) return;
+      queueOps(d.items.map(it => moveOpFor(it, it.mesh.matrix)));
+      $("editInfo").textContent = `moved by (${num(d.d.x, 4)}, ${num(d.d.y, 4)}, ${num(d.d.z, 4)}) mm`;
+    });
+    // palette parts and CAD files dropped onto the view
+    view.addEventListener("dragover", e => {
+      const types = [...(e.dataTransfer && e.dataTransfer.types || [])];
+      if (!types.includes("application/x-accelotl-shape") && !types.includes("Files")) return;
+      e.preventDefault(); e.dataTransfer.dropEffect = "copy";
+      $("dropzone").hidden = false; $("dropzoneText").textContent = types.includes("Files") ? "a STEP, STL or GDML file to import" : "a new part (onto a face, or into the view)";
+    });
+    view.addEventListener("dragleave", e => { if (!view.contains(e.relatedTarget)) $("dropzone").hidden = true; });
+    view.addEventListener("drop", e => {
+      $("dropzone").hidden = true;
+      const dt = e.dataTransfer; if (!dt) return;
+      const shape = dt.getData && dt.getData("application/x-accelotl-shape");
+      if (shape) { e.preventDefault(); addPartAt(shape, e); return; }
+      if (dt.files && dt.files.length) { e.preventDefault(); for (const f of dt.files) dropFile(f); }
+    });
+    for (const b of document.querySelectorAll("#palette button")) b.addEventListener("dragstart", e => { e.dataTransfer.setData("application/x-accelotl-shape", b.dataset.shape); e.dataTransfer.effectAllowed = "copy"; });
+  }
+  function dragTo(e) {
+    const d = E.drag, ray = rayAt(e), g = grid();
+    let delta;
+    if (E.axis) {
+      const a = new THREE.Vector3(E.axis === "x" ? 1 : 0, E.axis === "y" ? 1 : 0, E.axis === "z" ? 1 : 0);
+      const w0 = d.start.clone().sub(ray.origin), b = a.dot(ray.direction), den = 1 - b * b;
+      if (den < 1e-9) return;
+      const s = (b * ray.direction.dot(w0) - a.dot(w0)) / den;
+      delta = a.multiplyScalar(snapTo(s, g));
+    } else {
+      const p = ray.intersectPlane(d.plane, new THREE.Vector3()); if (!p) return;
+      delta = p.sub(d.start); delta.set(snapTo(delta.x, g), snapTo(delta.y, g), snapTo(delta.z, g));
+    }
+    d.d.copy(delta);
+    const T = new THREE.Matrix4().makeTranslation(delta.x, delta.y, delta.z);
+    d.items.forEach((it, k) => setItemMatrix(it, T.clone().multiply(d.M0s[k])));
+    $("editInfo").textContent = `Δ (${num(delta.x, 4)}, ${num(delta.y, 4)}, ${num(delta.z, 4)}) mm` + (E.axis ? ` along ${E.axis.toUpperCase()}` : "");
+  }
+  function cancelDrag() {
+    if (E.drag) E.drag.items.forEach((it, k) => setItemMatrix(it, E.drag.M0s[k]));
+    E.drag = null; E.cand = null; if (V.controls) V.controls.enabled = true; $("view").classList.remove("dragging");
+  }
+
+  // ---- mates: a feature of the part to move against a feature of another part, on the exact geometry
+  async function featureAt(it, hit, snap) {
+    const wpp = V.camera.position.distanceTo(hit.point) * 2 * Math.tan(V.camera.fov * Math.PI / 360) / ($("c").clientHeight || 800);
+    const body = Object.assign({ what: "feature", text: S.text, part: it.p.id, point: hit.point.toArray(), snap_mm: 12 * wpp, snap }, matToOp(it.mesh.matrix));
+    if (it.ghost) body.ops = S.pending.filter(o => GHOST_OPS.includes(o.op));
+    const r = await api("/api/measure", body);
+    return r.exact ? r.feature : null;
+  }
+  function markFeature(f) {
+    if (!E.group) { E.group = new THREE.Group(); V.scene3.add(E.group); }
+    const p = V3(f.point); E.group.add(mDot(p));
+    const dir = f.normal || f.dir;
+    if (dir) { const box = new THREE.Box3().setFromObject(V.built.group), L = Math.max(5, box.getSize(new THREE.Vector3()).length() / 25); E.group.add(mLine(p, p.clone().add(V3(dir).normalize().multiplyScalar(L)))); }
+  }
+  function endMate() { E.mate = null; if (E.group) clearGroup(E.group); $("matebar").hidden = true; }
+  async function mateClick(e, hit, it) {
+    if (!it) return;
+    let f;
+    try { f = await featureAt(it, hit, e.shiftKey); } catch (err) { toast(err.message, true); return; }
+    if (!f) { toast("no exact feature here: click a planar face or a cylinder, or Shift+click a circular edge or a vertex", true); return; }
+    const m = E.mate;
+    if (!m || m.result) {                                    // the first feature: of the part (or selection) to move
+      endMate();
+      const its = S.sel.has(it.p.id) ? selItems() : [it];
+      if (!S.sel.has(it.p.id)) selectOnly(it.p.id, true);
+      E.mate = { moving: it, items: its, M0s: its.map(x => x.mesh.matrix.clone()), f1: f, f2: null, result: null };
+      markFeature(f);
+      $("editInfo").textContent = `${f.what} of ${shortName(it)}: now click the feature to put it against`;
+      return;
+    }
+    if (m.items.includes(it)) { toast("now click a feature of another part"); return; }
+    m.f2 = f; markFeature(f);
+    $("mateGap").value = "0"; $("mateFlip").checked = false;
+    await solveMate();
+  }
+  async function solveMate() {
+    const m = E.mate; if (!m || !m.f2) return;
+    let r;
+    try { r = await api("/api/mate", { moving: m.f1, target: m.f2, gap: +$("mateGap").value || 0, flip: $("mateFlip").checked }); }
+    catch (err) { toast(err.message, true); return; }
+    m.result = r;
+    const R = r.rotation, t = r.translation;
+    const D = new THREE.Matrix4().set(R[0], R[1], R[2], t[0], R[3], R[4], R[5], t[1], R[6], R[7], R[8], t[2], 0, 0, 0, 1);
+    m.items.forEach((it, k) => setItemMatrix(it, D.clone().multiply(m.M0s[k])));
+    queueOps(m.items.map(it => moveOpFor(it, it.mesh.matrix)));
+    $("matebar").hidden = false;
+    $("mateText").textContent = `${r.kind}: ${m.f1.what} of ${shortName(m.moving)} → ${m.f2.what}` + (m.items.length > 1 ? ` (${m.items.length} parts move together)` : "");
+    $("editInfo").textContent = `mated (residual ${r.residual.toExponential(1)} mm)`;
+  }
+  $("mateGap").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); solveMate(); } });
+  $("mateGap").addEventListener("change", solveMate);
+  $("mateFlip").addEventListener("change", solveMate);
+  $("mateDone").addEventListener("click", endMate);
+
+  // ---- new parts from the palette: placed on the face they are dropped on (or in the view), material chosen first
+  const PALETTE = { box: "box", tubs: "tube", cons: "cone", sphere: "sphere", detector: "vd" };
+  function niceSize() {
+    const box = new THREE.Box3();
+    for (const it of V.items.values()) if (!it.marker && it.mesh && it.mesh.visible) box.expandByObject(it.mesh);
+    const L = box.isEmpty() ? 100 : box.getSize(new THREE.Vector3()).length() / 20, k = Math.pow(10, Math.floor(Math.log10(L))), f = L / k;
+    return Math.max(1, (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * k);
+  }
+  function uniqueName(base) {
+    const used = new Set([...(S.scene ? S.scene.placements.map(p => p.id) : []), ...E.ghosts.keys(), ...S.pending.filter(o => o.name).map(o => o.name)]);
+    let k = 1; while (used.has(`${base}${k}`)) k++;
+    return `${base}${k}`;
+  }
+  function shapeOf(shape, s) {   // -> [command, Accelotl shape, params, half height along the part's z]
+    if (shape === "box") return ["part", "box", { size: [s, s, s] }, s / 2];
+    if (shape === "tubs") return ["part", "tubs", { rIn: s / 4, rOut: s / 2, length: s }, s / 2];
+    if (shape === "cons") return ["part", "cons", { rOut1: s / 2, rOut2: s / 4, length: s }, s / 2];
+    if (shape === "sphere") return ["part", "sphere", { rOut: s / 2 }, s / 2];
+    return ["virtualdetector", "box", { size: [2 * s, 2 * s, 0.01] }, 0.005];
+  }
+  function rotationTo(n) {       // the smallest rotation taking +z onto n (row-major)
+    const z = new THREE.Vector3(0, 0, 1), q = new THREE.Quaternion().setFromUnitVectors(z, n.clone().normalize());
+    const e = new THREE.Matrix4().makeRotationFromQuaternion(q).elements;
+    return [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]];
+  }
+  async function addPartAt(shape, e) {
+    if (dirtyBlock()) return;
+    const s = niceSize(), [command, kind, params, h] = shapeOf(shape, s), name = uniqueName(PALETTE[shape] || shape);
+    const hit = pick(e), it = realItem(hit ? hit.object.userData.item : null);
+    let point, n = null;
+    if (hit && it) {
+      point = hit.point.clone();
+      try { const f = await featureAt(it, hit, false); if (f && f.kind === "plane") { point = V3(f.point); n = V3(f.normal); } } catch (err) { /* mesh normal below */ }
+      if (!n && hit.face) n = hit.face.normal.clone().transformDirection(it.mesh.matrixWorld);
+    } else {
+      const ray = rayAt(e), plane = new THREE.Plane().setFromNormalAndCoplanarPoint(V.camera.getWorldDirection(new THREE.Vector3()), V.controls.target);
+      point = ray.intersectPlane(plane, new THREE.Vector3()) || V.controls.target.clone();
+    }
+    const g = grid();
+    if (!n && g) point.set(snapTo(point.x, g), snapTo(point.y, g), snapTo(point.z, g));   // in empty space: on the grid
+    const pos = n ? point.clone().add(n.clone().normalize().multiplyScalar(h)) : point;
+    const op = { op: "add_part", name, command, shape: kind, params, position: pos.toArray(), rotation: n ? rotationTo(n) : [1, 0, 0, 0, 1, 0, 0, 0, 1],
+                 label: `add ${command === "virtualdetector" ? "virtual detector" : PALETTE[shape]} ${name}` + (it ? ` on ${shortName(it)}` : "") };
+    const finish = mat => { if (mat) op.material = mat; queueOps([op]); syncGhosts().then(() => { if (V.items.has(name)) selectOnly(name, true); }); };
+    if (command === "virtualdetector") finish(null);
+    else openPickerFor(`material of the new ${PALETTE[shape]} ${name}`, e.clientX, e.clientY, finish);
+  }
+
+  // ---- duplicate (part statements and new parts) and delete (statements removed, CAD parts excluded)
+  function duplicateSel() {
+    const its = selItems(); if (!its.length) { toast("select a part first"); return; }
+    const ops = [];
+    for (const it of its) {
+      const w = new THREE.Box3().setFromObject(it.mesh).getSize(new THREE.Vector3()).x, g = grid() || 1;
+      const M = new THREE.Matrix4().makeTranslation(Math.ceil((w * 1.1) / g) * g, 0, 0).multiply(it.mesh.matrix), t = matToOp(M);
+      if (it.ghost) ops.push(Object.assign({}, ghostOp(it.p.id), { name: uniqueName(it.p.id.replace(/\d+$/, "")) }, t));
+      else if (it.p.source && it.p.source.type === "statement") ops.push(Object.assign({ op: "duplicate_part", target: it.p.id, name: uniqueName(it.p.id + "_") }, t));
+      else toast(`${shortName(it)} comes from a CAD file: copy it in the CAD tool`, true);
+    }
+    if (ops.length) { queueOps(ops); syncGhosts(); }
+  }
+  function deleteSel() {
+    const its = selItems(); if (!its.length) { toast("select a part first"); return; }
+    const ghosts = its.filter(it => it.ghost).map(it => it.p.id), ops = [];
+    for (const it of its) {
+      if (it.ghost) continue;
+      if (it.p.source && it.p.source.type === "statement") ops.push({ op: "remove_part", target: it.p.id, label: `remove ${it.p.id}` });
+      else if (effective(it.p, "enabled")) ops.push({ op: "set", target: it.p.id, key: "enabled", value: "0", label: `${it.p.id}: excluded from the simulation (it comes from a CAD file)` });
+    }
+    if (!ghosts.length && !ops.length) return;
+    pushHistory();
+    S.pending = S.pending.filter(o => !(GHOST_OPS.includes(o.op) && ghosts.includes(o.name)));
+    if (ops.length) { S.pending.push(...ops); }
+    S.sel.clear(); afterHistory(); E.undo.length && updateEditButtons();
+  }
+  $("editDup").addEventListener("click", duplicateSel);
+  $("editDel").addEventListener("click", deleteSel);
+
+  // ---- CAD files dropped onto the view: uploaded into imports/ (never over a file), then a new import or a new version
+  async function dropFile(file) {
+    if (!/\.(step|stp|stl|gdml)$/i.test(file.name)) { toast(`${file.name}: drop STEP, STL or GDML files`, true); return; }
+    toast(`uploading ${file.name}…`);
+    let r;
+    try {
+      const body = file.arrayBuffer ? new Uint8Array(await file.arrayBuffer()) : file;
+      const resp = await fetch("/api/upload?name=" + encodeURIComponent(file.name), { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Accelotl-Token": TOKEN }, body });
+      r = await resp.json(); if (!resp.ok) throw new Error(r.error || resp.statusText);
+    } catch (err) { toast(err.message, true); return; }
+    E.drop = { file: r, material: null };
+    $("dropTitle").textContent = file.name; $("dropText").textContent = `saved as ${r.path} next to the .acc file (${(r.size / 1e6).toFixed(2)} MB, ${r.format.toUpperCase()})`;
+    $("dropAs").innerHTML = `<option value="">a new import</option>` + r.same_format_imports.map(id => `<option value="${esc(id)}">a new version of the import ${esc(id)}</option>`).join("");
+    $("dropName").value = r.name; $("dropMat").textContent = "choose…"; $("dropUnits").value = "mm";
+    $("dropMatRow").hidden = r.format === "gdml"; $("dropUnitsRow").hidden = r.format !== "stl";
+    $("dropNew").hidden = false; $("dropModal").hidden = false;
+  }
+  $("dropAs").addEventListener("change", () => { $("dropNew").hidden = !!$("dropAs").value; });
+  $("dropMat").addEventListener("click", e => openPickerFor("material of the imported parts", e.clientX, e.clientY, m => { E.drop.material = m; $("dropMat").textContent = m; }));
+  $("dropCancel").addEventListener("click", () => { $("dropModal").hidden = true; E.drop = null; });
+  $("dropOk").addEventListener("click", () => {
+    const d = E.drop; if (!d) return;
+    const target = $("dropAs").value, f = d.file;
+    let op;
+    if (target) op = { op: "import_file", target, value: f.path, label: `${target}: new CAD file ${f.path}` };
+    else {
+      const name = ($("dropName").value || f.name).trim();
+      if (!/^[A-Za-z_][\w.-]*$/.test(name)) { toast("name: letters, digits, _ . - (starting with a letter)", true); return; }
+      if (f.format !== "gdml" && !d.material) { toast("choose the material of the imported parts (no part without a material)", true); return; }
+      const q = /[\s"#]/.test(f.path) ? `"${f.path}"` : f.path;
+      op = { op: "add_import", name, line: `import ${q} name=${name}` + (d.material ? ` material=${d.material}` : "") + (f.format === "stl" && $("dropUnits").value !== "mm" ? ` units=${$("dropUnits").value}` : ""),
+             label: `import ${f.path} as ${name}` };
+    }
+    $("dropModal").hidden = true; E.drop = null;
+    queueOps([op]); openReview();
+  });
 
   // ============================================================ pending operations
   const isPending = id => S.pending.some(o => o.target === id);
@@ -682,8 +1019,9 @@
   }
   function queueOps(ops) {
     if (dirtyBlock()) return;
+    if (ops.length) pushHistory();
     for (const op of ops) {
-      const same = o => o.op === op.op && o.target === op.target && o.key === op.key;
+      const same = o => o.op === op.op && o.target === op.target && o.key === op.key && o.name === op.name;
       S.pending = S.pending.filter(o => !same(o));
       if (op.op === "move") S.pending = S.pending.filter(o => !(o.target === op.target && ["offset", "rotate", "position", "rotation"].includes(o.key)));
       if ((op.op === "set" || op.op === "unset") && ["offset", "rotate", "position", "rotation"].includes(op.key)) S.pending = S.pending.filter(o => !(o.op === "move" && o.target === op.target));
@@ -717,13 +1055,13 @@
     const total = S.pending.length;
     try {
       const res = await api("/api/accept", { text: S.saved, ops: S.pending, keep, base_mtime: S.mtime, have: Object.keys(S.solids) });
-      S.text = S.saved = res.text; S.mtime = res.mtime; S.pending = []; S.proposal = null; S.dirty = false;
+      S.text = S.saved = res.text; S.mtime = res.mtime; S.pending = []; S.proposal = null; S.dirty = false; clearHistory(); E.ghosts.clear(); endMate();
       setCodeView("editor"); $("code").value = S.text;
       loadScene(res.scene); updateSaveBtn();
       toast(keep.length ? `${keep.length} of ${total} change${total === 1 ? "" : "s"} written to the file` : "all changes discarded");
     } catch (e) { toast(e.message, true); }
   }
-  function discardAll() { S.pending = []; S.proposal = null; setCodeView("editor"); loadScene(S.scene); toast("changes from the 3D view discarded"); }
+  function discardAll() { S.pending = []; S.proposal = null; clearHistory(); E.ghosts.clear(); endMate(); setCodeView("editor"); loadScene(S.scene); toast("changes from the 3D view discarded"); }
   $("keepAll").addEventListener("click", async () => { const p = await ensureProposal(); if (p) acceptChanges(p.changes.map(c => c.id)); });
   $("discardAll").addEventListener("click", discardAll);
   $("reviewOne").addEventListener("click", async () => { const p = await ensureProposal(); if (!p) return; S.review = { i: 0, keep: new Map() }; showReviewStep(); });
@@ -847,6 +1185,7 @@
       $("selMaterial").classList.toggle("loud", mp);
       const en = its.map(x => effective(x.p, "enabled"));
       $("selEnabled").checked = en.every(Boolean); $("selEnabled").indeterminate = !en.every(Boolean) && en.some(Boolean);
+      showStep(its);
       $("resetCad").hidden = !its.some(x => x.p.cad && (x.p.cad.deviates || S.pending.some(o => o.op === "move" && o.target === x.p.id)));
       const a = its.every(x => S.opacity.has(x.p.id)) ? S.opacity.get(its[0].p.id) : 1;
       $("selOpacity").value = Math.round(a * 100); $("vSelOpacity").textContent = "applies to all";
@@ -876,16 +1215,34 @@
       $("selMode").classList.toggle("pending", pendingValue(p.id, "mode") !== undefined);
     }
     $("selEnabled").checked = effective(p, "enabled");
+    showStep(its);
     $("resetCad").hidden = !(p.cad && (p.cad.deviates || moveOp));
     const own = S.opacity.has(p.id), a = own ? S.opacity.get(p.id) : p.color[3];
     $("selOpacity").value = Math.round(a * 100); $("vSelOpacity").textContent = a.toFixed(2) + (own ? "" : " (file)");
   }
   const single = () => { const its = selItems(); return its.length === 1 ? its[0] : null; };
+  // the step limit of the selected parts: their own stepmax= (pending or in the file); the placeholder says what
+  // applies without one (physics stepmax, or none)
+  function showStep(its) {
+    const own = its.map(x => { const v = pendingValue(x.p.id, "stepmax"); return v === undefined ? (x.p.stepmax == null ? "" : String(x.p.stepmax)) : (v === null ? "" : v); });
+    const same = own.every(v => v === own[0]);
+    const phys = S.scene && S.scene.physics_stepmax;
+    $("selStep").value = same ? own[0] : "";
+    $("selStep").placeholder = !same ? "mixed" : phys ? `${phys} mm (physics stepmax)` : "none (mm)";
+    $("selStep").classList.toggle("pending", its.some(x => pendingValue(x.p.id, "stepmax") !== undefined));
+  }
   function onEnter(id, f) { $(id).addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); f($(id).value.trim()); } }); }
   onEnter("selPos", v => { const it = single(); if (!it || !v) return; queueOp({ op: "set", target: it.p.id, key: "position", value: v }); previewTyped(it, v); });
   onEnter("selRot", v => { const it = single(); if (!it || v === "(pending move)") return; queueOp(v ? { op: "set", target: it.p.id, key: "rotation", value: v } : { op: "unset", target: it.p.id, key: "rotation" }); });
   onEnter("selOffset", v => { const it = single(); if (!it || v === "(pending move)") return; queueOp(v ? { op: "set", target: it.p.id, key: "offset", value: v } : { op: "unset", target: it.p.id, key: "offset" }); });
   onEnter("selRotate", v => { const it = single(); if (!it || v === "(pending move)") return; queueOp(v ? { op: "set", target: it.p.id, key: "rotate", value: v } : { op: "unset", target: it.p.id, key: "rotate" }); });
+  onEnter("selStep", v => {
+    const ps = selItems().map(it => it.p);
+    if (!ps.length) return;
+    if (v && /^[-+0-9.eE]+$/.test(v) && !(+v > 0)) { toast("step limit: a length > 0 in mm (empty removes it)", true); return; }
+    queueOps(ps.map(p => v ? { op: "set", target: p.id, key: "stepmax", value: v }
+                           : (p.stepmax != null || pendingValue(p.id, "stepmax") !== undefined ? { op: "unset", target: p.id, key: "stepmax" } : null)).filter(Boolean));
+  });
   onEnter("selTol", v => { const it = single(); if (!it || !v) return; if (!(+v > 0)) { toast("tol must be a positive number (mm)", true); return; } queueOp({ op: "set", target: it.p.id, key: "tol", value: v }); });
   $("selMode").addEventListener("change", () => { const it = single(); if (it) queueOp({ op: "set", target: it.p.id, key: "mode", value: $("selMode").value }); });
   $("selEnabled").addEventListener("change", () => setEnabled(selItems().map(it => it.p), $("selEnabled").checked));
@@ -926,7 +1283,17 @@
   // ============================================================ material picker (one part or the selection)
   const COMMON = ["G4_Al", "G4_Cu", "G4_STAINLESS-STEEL", "G4_Fe", "G4_Ti", "G4_W", "G4_Pb", "G4_Si", "G4_KAPTON", "G4_MYLAR",
     "G4_PLASTIC_SC_VINYLTOLUENE", "G4_POLYSTYRENE", "G4_POLYETHYLENE", "G4_TEFLON", "G4_BRASS", "G4_AIR", "G4_Galactic", "G4_WATER"];
-  const picker = { ps: [], items: [], act: 0 };
+  const picker = { ps: [], items: [], act: 0, onPick: null };
+  async function openPickerFor(title, x, y, onPick) {
+    if (dirtyBlock()) return;
+    try { await loadNist(); } catch (e) { toast(e.message, true); return; }
+    picker.ps = []; picker.onPick = onPick;
+    const pk = $("picker"); pk.hidden = false;
+    pk.style.left = Math.max(6, Math.min(x, window.innerWidth - 340)) + "px";
+    pk.style.top = Math.max(6, Math.min(y, window.innerHeight - 380)) + "px";
+    $("pickTitle").textContent = title;
+    $("pickInput").value = ""; renderPicker(); $("pickInput").focus();
+  }
   async function loadNist() { if (!S.nist) S.nist = (await api("/api/materials")).nist; return S.nist; }
   async function openPicker(ps, x, y) {
     if (!ps.length || dirtyBlock()) return;
@@ -940,7 +1307,7 @@
       : `material of ${ps.length} selected parts (now: ${mats.size === 1 ? [...mats][0] : mats.size + " different"})`;
     $("pickInput").value = ""; renderPicker(); $("pickInput").focus();
   }
-  function closePicker() { $("picker").hidden = true; picker.ps = []; }
+  function closePicker() { $("picker").hidden = true; picker.ps = []; picker.onPick = null; }
   function densityOf(name) {
     const u = S.scene && S.scene.materials && S.scene.materials[name];
     if (u) return u.density;
@@ -954,7 +1321,7 @@
     const ordered = [...user, ...COMMON.filter(n => byName.has(n)).map(n => byName.get(n)), ...S.nist.filter(m => !COMMON.includes(m.name))];
     picker.items = ordered.filter(m => !q || m.name.toLowerCase().includes(q)).slice(0, 200);
     picker.act = 0;
-    const cur = picker.ps.length === 1 ? effective(picker.ps[0], "material") : null;
+    const cur = picker.ps.length === 1 ? effective(picker.ps[0], "material") : null;   // (none when choosing for a new part)
     $("pickList").innerHTML = picker.items.map((m, i) => `<li data-i="${i}" class="${i === 0 ? "act" : ""} ${m.name === cur ? "cur" : ""}"><span>${esc(m.name)}${m.user ? " · defined in file" : ""}</span><span class="d">${m.density < 0.01 ? m.density.toExponential(2) : +m.density.toFixed(4)} g/cm³</span></li>`).join("") || "<li>no match</li>";
   }
   $("pickInput").addEventListener("input", renderPicker);
@@ -969,7 +1336,9 @@
   });
   $("pickList").addEventListener("click", e => { const li = e.target.closest("li[data-i]"); if (li) choose(+li.dataset.i); });
   function choose(i) {
-    const m = picker.items[i], ps = picker.ps; if (!m || !ps.length) return;
+    const m = picker.items[i], ps = picker.ps;
+    if (m && picker.onPick) { const f = picker.onPick; closePicker(); f(m.name); return; }
+    if (!m || !ps.length) return;
     closePicker();
     const ops = ps.filter(p => effective(p, "material") !== m.name).map(p => ({ op: "set", target: p.id, key: "material", value: m.name }));
     if (!ops.length) return;
@@ -1016,7 +1385,7 @@
   const tmpV = new THREE.Vector3();
   function measureFrame() {   // constant on-screen size of dots and labels
     const h = $("c").clientHeight || 800, k = 2 * Math.tan(V.camera.fov * Math.PI / 360) / h;
-    for (const g of [MZ.group, MZ.temp]) g.traverse(o => {
+    for (const g of [MZ.group, MZ.temp, E.group].filter(Boolean)) g.traverse(o => {
       if (!o.userData.px) return;
       const wpp = V.camera.position.distanceTo(o.getWorldPosition(tmpV)) * k, s = o.userData.px * wpp;
       if (o.isSprite) o.scale.set(s * o.userData.aspect, s, 1); else o.scale.setScalar(s);
@@ -1260,8 +1629,18 @@
       if (!(ev >= 1) || !Number.isInteger(ev) || !(th >= 1) || !Number.isInteger(th)) { toast("events and threads must be positive integers", true); return; }
       body.events = ev; body.threads = th;
     } else if (kind === "check") body.threads = 1;
-    try { const st = await api("/api/job", body); showJob(st); pollJob(); }
+    else if (kind === "replay") {
+      const id = $("replayEvent").value.trim();
+      if (!/^-?\d+$/.test(id)) { toast("replay: give the EventID of an event of the last run", true); return; }
+      body.event = +id;
+    }
+    try { const st = await api("/api/job", body); showJob(st); pollJob(); if (st.warning) toast(st.warning, true); }
     catch (e) { toast(e.message, true); }
+  }
+  // a run with per-event seeds can replay any of its events (its record has "seeding")
+  function setRunRecord(md) {
+    J.run = md && md.seeding ? md : null;
+    $("replayRow").hidden = !J.run;
   }
   function pollJob() {
     clearTimeout(J.timer);
@@ -1274,9 +1653,10 @@
   }
   function showJob(st) {
     const running = st.state === "running";
-    const what = { run: "simulation", check: "geometry check", build: "building the runner" }[st.kind] || "";
+    const what = { run: "simulation", check: "geometry check", build: "building the runner", replay: `replay of EventID ${st.event}` }[st.kind] || "";
     $("runState").textContent = running ? `${what} running…` : st.state === "idle" ? "" : `${what}: ${st.state}`;
-    $("runBtn").disabled = $("checkBtn").disabled = running || !st.accrun;
+    $("runBtn").disabled = $("checkBtn").disabled = $("replayBtn").disabled = running || !st.accrun;
+    if ("run" in st) setRunRecord(st.run);
     $("stopBtn").hidden = !running || st.kind === "build";
     $("buildBtn").hidden = !!st.accrun || running;
     $("runBarBox").hidden = !(running && st.kind === "run" && st.total);
@@ -1295,16 +1675,19 @@
     }
     const md = st.metadata;
     if (md) {
-      const lines = [`${st.kind === "run" ? `${md.events} events in ${md.run_seconds.toFixed(2)} s · ${md.threads} thread(s) · seed ${md.seed} · ${md.physics}` : "geometry built"} · ${md.volumes} volumes (${md.geometry_seconds.toFixed(1)} s)`];
+      const lines = [`${st.kind === "replay" ? `EventID ${md.replay_event} re-simulated · seed ${md.seed} · ${md.physics}`
+                      : st.kind === "run" ? `${md.events} events in ${md.run_seconds.toFixed(2)} s · ${md.threads} thread(s) · seed ${md.seed} · ${md.physics}` : "geometry built"} · ${md.volumes} volumes (${md.geometry_seconds.toFixed(1)} s)`];
+      if (md.decays_recorded) lines.push(`${md.decays_recorded} decays in DecayOutput`);
       if (md.facets_rejected) lines.push(`WARNING: ${md.facets_rejected} mesh facets rejected by Geant4`);
       if (st.out) lines.push(`output: ${st.out}`);
       $("runInfo").textContent = lines.join("\n") + (st.state !== "done" ? "\n" + (st.log || []).slice(-3).join("\n") : "");
     }
     J.overlaps = st.overlaps;
     renderOverlaps();
-    if (st.kind === "run" && st.state === "done" || st.kind === "check" && !J.data.length) {
+    if (st.kind === "run" && st.state === "done" || st.kind === "replay" && st.state === "done" || st.kind === "check" && !J.data.length) {
       try { const r = await api("/api/job?tracks=1"); drawTracks(r.tracks || []); } catch (e) { /* no tracks */ }
     }
+    $("backToRun").hidden = !(st.kind === "replay" && st.state === "done");
   }
   function renderOverlaps() {
     const ov = J.overlaps;
@@ -1419,7 +1802,20 @@
     }
     list.scrollTop = top;
   }
-  $("trkEvent").addEventListener("change", renderTracks);
+  $("trkEvent").addEventListener("change", () => {
+    renderTracks();
+    const d = J.data.find(x => String(x.event) === $("trkEvent").value);   // replaying starts from the event on view
+    if (d && $("backToRun").hidden) $("replayEvent").value = d.input;
+  });
+  $("replayBtn").addEventListener("click", () => startJob("replay"));
+  $("replayEvent").addEventListener("keydown", e => { if (e.key === "Enter") startJob("replay"); });
+  $("backToRun").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/job?tracks=run");
+      drawTracks(r.tracks || []); $("backToRun").hidden = true;
+      $("runInfo").textContent = r.metadata ? `the run: ${r.metadata.events} events · seed ${r.metadata.seed}${r.out ? `\noutput: ${r.out}` : ""}` : "";
+    } catch (e) { toast(e.message, true); }
+  });
   $("trkShowAll").addEventListener("click", () => { J.hiddenKinds.clear(); J.only = null; J.hl = null; renderTracks(); });
   $("showTracks").addEventListener("change", () => { J.tracks.visible = $("showTracks").checked; if (J.trkBtn) J.trkBtn.setAttribute("aria-pressed", $("showTracks").checked); });
   $("runBtn").addEventListener("click", () => startJob("run"));
@@ -1544,6 +1940,10 @@
               <button class="btn" data-act="open" data-id="${esc(i.id)}" type="button">Open in CAD</button>
               ${i.pinned && i.pinned === i.sha.slice(0, 12) ? "" : `<button class="btn" data-act="pin" data-id="${esc(i.id)}" type="button">Pin this version</button>`}
               ${changed ? `<button class="btn loud" data-act="compare" data-id="${esc(i.id)}" type="button">Compare with the file on disk</button>` : ""}
+              ${ONSHAPE.test(i.cad || "") ? `<span class="v" style="width:100%">Onshape (read-only):</span>
+                <button class="btn sm" data-act="os-status" data-id="${esc(i.id)}" type="button" title="has the Onshape document changed since this STEP? (reads only)">changed?</button>
+                <button class="btn sm" data-act="os-materials" data-id="${esc(i.id)}" type="button" title="Onshape's materials, proposed as Geant4 materials (reads only; you review every change)">materials</button>
+                <button class="btn sm" data-act="os-volumes" data-id="${esc(i.id)}" type="button" title="Onshape's volume of every part against the imported geometry (reads only)">volumes</button>` : ""}
             </div></td></tr>`;
         }).join("");
     }
@@ -1551,9 +1951,54 @@
     $("cadTool").innerHTML = cmd ? `Configured: <code>${esc(cmd)}</code> (<code>{file}</code> is replaced by the imported file).`
       : `No local CAD tool configured. Start Accelotl with <code>ACCELOTL_CAD_COMMAND="freecad {file}"</code> (or put <code>{"cad_command": "…"}</code> in <code>~/.config/accelotl/config.json</code>) to open imported files from here.`;
   }
+  // ---- the READ-ONLY Onshape link (cad=https://*.onshape.com/documents/...): status, materials, volumes
+  const ONSHAPE = /^https:\/\/[A-Za-z0-9.-]+\.onshape\.com\/documents\//;
+  const fmtRel = x => x === null || x === undefined ? "—" : (x >= 0 ? "+" : "") + x.toExponential(1);
+  async function onshapeCheck(imp, what) {
+    const box = $("onshapeBox"), acts = $("onshapeActions");
+    box.hidden = false; acts.innerHTML = ""; $("onshapeTable").innerHTML = "";
+    $("onshapeTitle").textContent = `Onshape · ${imp.id}`;
+    $("onshapeText").textContent = "asking Onshape (read-only)…";
+    let r;
+    try { r = await api("/api/onshape", { import: imp.id, what }); }
+    catch (err) { $("onshapeText").textContent = err.message; return; }
+    if (what === "status") {
+      $("onshapeText").textContent = r.changed === true ? `The document CHANGED in Onshape since the state this STEP was exported from (${r.recorded} → ${r.microversion}). Export it again from Onshape, then use "Compare with the file on disk".`
+        : r.changed === false ? "Unchanged in Onshape since the state this STEP was exported from."
+        : `Onshape's current state is ${r.microversion || "a version"}. This import does not say which state its STEP was exported from (cadv=).`;
+      $("onshapeTable").innerHTML = r.versions.length ? "<tr><th>Onshape version</th><th>created</th></tr>" + r.versions.map(v => `<tr><td>${esc(v.name || v.id)}</td><td>${esc(v.created)}</td></tr>`).join("") : "";
+      if (r.microversion && r.microversion !== r.recorded) {
+        const b = document.createElement("button"); b.className = "btn"; b.type = "button";
+        b.textContent = "This STEP was just exported from Onshape's current state";
+        b.title = "records cadv= in the import line (a reviewed edit), so later checks can tell whether Onshape changed";
+        b.addEventListener("click", () => { queueOp({ op: "set_import", target: imp.id, key: "cadv", value: r.microversion, label: `${imp.id}: exported from Onshape state ${r.microversion}` }); openReview(); });
+        acts.appendChild(b);
+      }
+    } else if (what === "materials") {
+      const s = r.summary;
+      $("onshapeText").textContent = `${s.found} of ${s.parts} parts found in the Onshape document; ${s.proposals} material change${s.proposals === 1 ? "" : "s"} proposed. Nothing changes until you keep them in the Code tab.`;
+      $("onshapeTable").innerHTML = "<tr><th>part</th><th>in Onshape</th><th>material</th><th>density</th><th>now</th><th>proposed</th><th></th></tr>" + r.rows.map(x =>
+        `<tr><td>${esc(x.id)}</td><td>${esc(x.onshape || "—")}</td><td>${esc(x.material || "—")}</td><td class="num">${x.density ? x.density.toFixed(3) + " g/cm³" : "—"}</td>
+         <td>${esc(x.current || "—")}</td><td class="${x.proposal && x.proposal !== x.current ? "changed" : ""}">${esc(x.proposal || "—")}</td><td><span class="v">${esc(x.note || "")}</span></td></tr>`).join("");
+      if (r.ops.length) {
+        const b = document.createElement("button"); b.className = "btn loud"; b.type = "button";
+        b.textContent = `Propose these ${s.proposals} material${s.proposals === 1 ? "" : "s"} for review`;
+        b.addEventListener("click", () => { queueOps(r.ops); openReview(); });
+        acts.appendChild(b);
+      }
+    } else {
+      const s = r.summary;
+      $("onshapeText").textContent = (s.warning ? s.warning + " " : "") + `${s.compared} of ${s.parts} parts compared with Onshape's own volumes (its geometry kernel): ` +
+        (s.compared ? `B-rep largest |ΔV|/V ${s.max_abs_brep_rel.toExponential(1)}, typical ${s.median_abs_brep_rel.toExponential(1)}.` : "none found.");
+      $("onshapeTable").innerHTML = "<tr><th>part</th><th>in Onshape</th><th>Onshape volume</th><th>exact B-rep ΔV/V</th><th>simulation mesh ΔV/V</th></tr>" + r.rows.map(x =>
+        `<tr><td>${esc(x.id)}</td><td>${esc(x.onshape || "not found")}</td><td class="num">${x.onshape_mm3 ? x.onshape_mm3.toFixed(4) + " mm³" : "—"}</td>
+         <td class="num ${x.brep_rel !== null && Math.abs(x.brep_rel) > 1e-4 ? "bad" : ""}">${fmtRel(x.brep_rel)}</td><td class="num">${fmtRel(x.mesh_rel)}</td></tr>`).join("");
+    }
+  }
   $("impTable").addEventListener("click", async e => {
     const b = e.target.closest("button[data-act]"); if (!b) return;
     const imp = S.scene.imports.find(i => i.id === b.dataset.id); if (!imp) return;
+    if (b.dataset.act.startsWith("os-")) { onshapeCheck(imp, b.dataset.act.slice(3)); return; }
     if (b.dataset.act === "open") {
       if (imp.cad && /^https?:\/\//.test(imp.cad)) { window.open(imp.cad, "_blank", "noopener"); return; }
       try { const r = await api("/api/open-cad", { import: imp.id }); toast("started: " + r.command); } catch (err) { toast(err.message, true); }
@@ -1626,6 +2071,9 @@
       if (!$("reviewModal").hidden) { $("reviewModal").hidden = true; S.review = null; return; }
       if (!$("ctx").hidden) { $("ctx").hidden = true; return; }
       if (V.tc && V.tc.object) { stopGizmo(); return; }
+      if (E.drag) { cancelDrag(); return; }
+      if (E.mate) { endMate(); $("editInfo").textContent = ""; return; }
+      if (!$("dropModal").hidden) { $("dropModal").hidden = true; E.drop = null; return; }
       if (MZ.mode) { if (MZ.pts.length) { MZ.pts = []; clearGroup(MZ.temp); MZ.hover = null; $("mhint").textContent = MODES[MZ.mode].hint + SNAP_HINT; } else setMeasureMode(null); return; }
       if (section.active) { closeSection(); return; }
       if (S.isolated) { isolate(null); return; }
@@ -1634,7 +2082,13 @@
     const tag = (e.target && e.target.tagName) || "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || S.tab !== "sim") return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); selectAll(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && E.on) { e.preventDefault(); duplicateSel(); return; }
+    if (E.drag && ["x", "y", "z"].includes(e.key.toLowerCase())) { E.axis = e.key.toLowerCase(); return; }
+    if (E.on && (e.key === "Delete" || e.key === "Backspace")) { e.preventDefault(); deleteSel(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "e" || e.key === "E") { setEditMode(!E.on); return; }
     const its = selItems();
     if (e.key === "g" || e.key === "G") startGizmo("translate");
     else if (e.key === "r" || e.key === "R") startGizmo("rotate");
@@ -1644,12 +2098,13 @@
     else if ((e.key === "i" || e.key === "I") && its.length) { if (S.isolated && its.every(it => S.isolated.has(it.p.id)) && S.isolated.size === its.length) isolate(null); else isolate(its.map(it => it.p.id)); }
     else if (e.key === "m" || e.key === "M") setMeasureMode("distance");
   });
+  window.addEventListener("keyup", e => { if (E.axis && e.key.toLowerCase() === E.axis) E.axis = null; });
   const THEMES = ["auto", "light", "dark"];
   function setTheme(t) { if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t); store("accelotl-theme", t); applyTheme(); }
   $("themeBtn").addEventListener("click", () => { const cur = document.documentElement.getAttribute("data-theme") || "auto"; setTheme(THEMES[(THEMES.indexOf(cur) + 1) % 3]); });
   const savedTheme = store("accelotl-theme"); if (savedTheme && savedTheme !== "auto") document.documentElement.setAttribute("data-theme", savedTheme);
 
-  window.ACCELOTL_DEBUG = { S, V, MZ, J, F };      // for tests and the browser console
+  window.ACCELOTL_DEBUG = { S, V, MZ, J, F, E };      // for tests and the browser console
   async function start() {
     try {
       const st = await api("/api/state");

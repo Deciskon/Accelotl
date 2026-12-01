@@ -5,6 +5,8 @@
 #include "G4GDMLParser.hh"
 #endif
 #include "G4LogicalVolume.hh"
+#include "G4Track.hh"
+#include "G4UserLimits.hh"
 #include "G4Material.hh"
 #include "G4SystemOfUnits.hh"
 #include "G4VPhysicalVolume.hh"
@@ -122,9 +124,19 @@ int checkOverlaps(const DetectorConstruction& det, int points, double tolMm, con
   return above;
 }
 
+// the step limit Geant4 holds for a logical volume (mm), 0 if none
+static double stepLimit(const G4LogicalVolume* lv) {
+  G4UserLimits* u = lv->GetUserLimits();
+  if (!u) return 0;
+  // G4UserLimits' maximum step does not depend on the track; never deleted (a static G4Track would be destroyed
+  // after Geant4's allocators at exit)
+  static const G4Track* probe = new G4Track();
+  return u->GetMaxAllowedStep(*probe) / mm;
+}
+
 void dumpGeometry(const DetectorConstruction& det, const std::string& jsonPath) {
   std::ofstream o(jsonPath);
-  o << std::setprecision(17) << "{\"volumes\": [";
+  o << std::setprecision(17) << "{\"world_stepmax_mm\": " << stepLimit(det.World()->GetLogicalVolume()) << ", \"volumes\": [";
   bool first = true;
   for (const auto& v : det.Placed()) {
     const G4RotationMatrix& R = v.rot;              // global, also for daughters (their PV holds the local placement)
@@ -137,7 +149,7 @@ void dumpGeometry(const DetectorConstruction& det, const std::string& jsonPath) 
       << ", \"material\": \"" << jsonEscape(m->GetName()) << "\", \"density\": " << m->GetDensity() / (g / cm3)
       << ", \"mee_eV\": " << m->GetIonisation()->GetMeanExcitationEnergy() / eV << ", \"temperature_K\": " << m->GetTemperature() / kelvin
       << ", \"pressure_Pa\": " << m->GetPressure() / hep_pascal << ", \"state\": " << static_cast<int>(m->GetState())
-      << ", \"sensitive\": \"" << v.role << "\"}";
+      << ", \"sensitive\": \"" << v.role << "\", \"stepmax_mm\": " << stepLimit(v.lv) << "}";
     first = false;
   }
   o << "\n], \"meshes\": [";

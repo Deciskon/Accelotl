@@ -43,6 +43,11 @@
             <button class="btn" id="stopBtn" type="button" hidden>Stop</button>
             <button class="btn loud" id="buildBtn" type="button" hidden title="compile runner/ with CMake against Geant4">Build the runner</button>
           </div>
+          <div class="row" id="replayRow" hidden>
+            <label class="mini" title="re-simulate one event of the last run alone, with ALL its trajectories: the same seed gives exactly the same event (results in the run's replay_EventID folder; the run stays as it is)">replay EventID <input type="text" id="replayEvent" size="8" spellcheck="false"></label>
+            <button class="btn" id="replayBtn" type="button">Replay</button>
+            <button class="btn sm" id="backToRun" type="button" hidden title="show the trajectories of the run again">back to the run</button>
+          </div>
           <div class="bar" id="runBarBox" hidden><div id="runBar"></div></div>
           <div class="selinfo" id="runInfo"></div>
           <div id="ovBox" hidden>
@@ -78,6 +83,7 @@
         <section class="caption">
           <p>Everything you change here (moving, rotating, material, geometry mode, excluding a part) becomes a pending change to the code. Nothing is written to the file until you review the changes in the Code tab and keep them. Hiding a part or changing its opacity only affects the view.</p>
           <p>In the view: click selects, <kbd>Shift</kbd>+click adds/removes, <kbd>Ctrl</kbd>+click isolates a part (again, or on empty space: everything back), <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click sets the material (of the whole selection if the part is in it), double-click hides.</p>
+          <p><kbd>E</kbd> edit mode: drag parts (hold <kbd>X</kbd>/<kbd>Y</kbd>/<kbd>Z</kbd> for one axis), <b>mate</b> a face, axis or circular edge onto another part's (exact geometry), add parts from the palette, drop STEP/STL/GDML files, <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate, <kbd>Delete</kbd> · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redo. Everything stays a reviewed change of the code.</p>
           <p><kbd>G</kbd> move · <kbd>R</kbd> rotate · <kbd>F</kbd> fly to · <kbd>H</kbd> hide · <kbd>I</kbd> isolate · <kbd>Ctrl</kbd>+<kbd>A</kbd> select all · <kbd>M</kbd> measure · <kbd>Esc</kbd> stop / close · right-click a part (in the view or the list): its menu with material, colour, placement and actions; on empty space: section view.</p>
           <p>Measurements use the exact CAD geometry: a click lands on the true surface (not the triangles); <kbd>Shift</kbd>+click snaps to the centre of a circular edge or the axis of a cylinder/cone, <kbd>Alt</kbd>+click takes the raw mesh point.</p>
         </section>
@@ -87,6 +93,7 @@
         <canvas id="c" tabindex="0"></canvas>
         <div class="tools">
           <button class="btn" id="toggle" type="button">◀ panel</button>
+          <button class="btn" id="editBtn" type="button" aria-pressed="false" title="Edit mode (E): drag parts, mate them on their exact geometry, add parts, drop CAD files">edit</button>
           <div class="seg" id="measureModes" title="measure (exact CAD geometry)">
             <button type="button" data-m="distance" aria-pressed="false" title="M">distance</button><button type="button" data-m="angle" aria-pressed="false">angle</button><button type="button" data-m="faces" aria-pressed="false" title="angle between two faces (normals) or axes">face angle</button><button type="button" data-m="size" aria-pressed="false">dimensions</button><button type="button" data-m="field" aria-pressed="false" title="the field at a point, as Geant4 sees it">field</button>
           </div>
@@ -99,6 +106,26 @@
           <button class="btn sm" id="probeGo" type="button">probe</button>
         </div>
         <div class="banner" id="banner" hidden><span id="bannerText"></span><button class="btn" id="bannerReview" type="button">Review in the code</button></div>
+        <div class="editbar" id="editbar" hidden>
+          <div class="seg" id="editTools"><button type="button" data-t="drag" aria-pressed="true" title="drag a part (or the selection); hold X, Y or Z: along that axis">drag</button><button type="button" data-t="mate" aria-pressed="false" title="mate: click a face, axis or (Shift) circular edge of the part to move, then the one to put it against">mate</button></div>
+          <span class="v">add</span>
+          <div class="palette" id="palette" title="drag into the view, onto a face">
+            <button type="button" draggable="true" data-shape="box">box</button><button type="button" draggable="true" data-shape="tubs">tube</button><button type="button" draggable="true" data-shape="cons">cone</button><button type="button" draggable="true" data-shape="sphere">sphere</button><button type="button" draggable="true" data-shape="detector" title="a virtual detector: records every crossing">detector</button>
+          </div>
+          <label class="mini" title="drags move in steps of this size (relative to where the drag started)">grid <select id="editGrid"><option value="0">off</option><option value="0.01">0.01 mm</option><option value="0.1">0.1 mm</option><option value="1" selected>1 mm</option><option value="10">10 mm</option></select></label>
+          <button class="btn sm" id="editDup" type="button" title="Ctrl+D">duplicate</button>
+          <button class="btn sm" id="editDel" type="button" title="Delete">delete</button>
+          <button class="btn sm" id="editUndo" type="button" title="Ctrl+Z">undo</button>
+          <button class="btn sm" id="editRedo" type="button" title="Ctrl+Shift+Z">redo</button>
+          <span class="v" id="editInfo"></span>
+        </div>
+        <div class="matebar" id="matebar" hidden>
+          <span id="mateText"></span>
+          <label class="mini">gap <input type="text" id="mateGap" size="6" value="0" spellcheck="false"> mm</label>
+          <label class="mini"><input type="checkbox" id="mateFlip"> flip</label>
+          <button class="btn sm" id="mateDone" type="button">done</button>
+        </div>
+        <div class="dropzone" id="dropzone" hidden>drop: <span id="dropzoneText"></span></div>
         <div class="gizmobar" id="gizmobar" hidden>
           <span id="gizmoMode"></span>
           <label>snap <select id="snap"><option value="0">off</option><option value="0.1">0.1 mm · 1°</option><option value="1" selected>1 mm · 5°</option><option value="10">10 mm · 15°</option></select></label>
@@ -128,6 +155,7 @@
               <div class="field" style="margin-top:5px"><span>geometry</span><select id="selMode" title="auto: exact primitive if recognised, else mesh"><option>auto</option><option>exact</option><option>mesh</option></select></div>
               <div class="field" style="margin-top:5px"><span>tol (mm)</span><input type="text" id="selTol" spellcheck="false" title="tessellation tolerance for this part; Enter applies"></div>
             </div>
+            <div class="field" style="margin-top:5px"><span>step limit</span><input type="text" id="selStep" spellcheck="false" title="the longest step Geant4 takes in this part (mm; stepmax=). Only finer than physics stepmax has an effect. Applies to every selected part; empty: remove; Enter applies"></div>
             <label style="font-size:12.5px"><input type="checkbox" id="selEnabled"> include in the simulation</label>
             <label class="slider">view opacity <span class="v" id="vSelOpacity"></span><input type="range" id="selOpacity" min="0" max="100" step="5" value="100"></label>
             <div class="row">
@@ -199,6 +227,12 @@
           <div style="overflow:auto;max-height:40vh"><table id="cadChangeTable"></table></div>
           <div class="actions" style="margin-top:10px"><button class="btn loud" id="cadUseNew" type="button">Use the new version</button></div>
         </div>
+        <div class="card" id="onshapeBox" hidden>
+          <h2 id="onshapeTitle"></h2>
+          <p id="onshapeText"></p>
+          <div style="overflow:auto;max-height:45vh"><table id="onshapeTable"></table></div>
+          <div class="actions" style="margin-top:10px" id="onshapeActions"></div>
+        </div>
         <div class="card">
           <h2>Export the geometry as simulated</h2>
           <p><b>STEP</b>: every part at its simulated placement, CAD parts with their exact shape. Open it in your CAD tool on top of the master model to see any difference. <b>STL</b>: the triangle meshes the simulation uses.</p>
@@ -215,6 +249,20 @@
   </main>
 </div>
 
+<div class="modal" id="dropModal" hidden role="dialog" aria-modal="true" aria-labelledby="dropTitle">
+  <div class="box" style="width:min(560px, 94vw)">
+    <div class="eyebrow">dropped CAD file</div>
+    <div class="label" id="dropTitle"></div>
+    <p class="v" id="dropText"></p>
+    <div class="field"><span>use it as</span><select id="dropAs"></select></div>
+    <div id="dropNew">
+      <div class="field" style="margin-top:6px"><span>name</span><input type="text" id="dropName" spellcheck="false"></div>
+      <div class="field" style="margin-top:6px" id="dropMatRow"><span>material</span><button class="btn mat" id="dropMat" type="button">choose…</button></div>
+      <div class="field" style="margin-top:6px" id="dropUnitsRow"><span>units</span><select id="dropUnits"><option>mm</option><option>cm</option><option>m</option><option>in</option></select></div>
+    </div>
+    <div class="row"><button class="btn" id="dropCancel" type="button">Cancel</button><button class="btn loud" id="dropOk" type="button">Propose (review in the code)</button></div>
+  </div>
+</div>
 <div class="modal" id="reviewModal" hidden role="dialog" aria-modal="true" aria-labelledby="rvTitle">
   <div class="box">
     <div class="eyebrow" id="rvTitle"></div>

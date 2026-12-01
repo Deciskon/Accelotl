@@ -24,9 +24,9 @@ SHAPES = {
     "sphere": (("rOut",), {"rIn": "0", "phi0": "0", "dphi": "360", "theta0": "0", "dtheta": "180"}),
     "polycone": (("z", "rOut"), {"rIn": None, "phi0": "0", "dphi": "360"}),
 }
-PLACEMENT_KEYS = {"position", "rotation", "material", "color", "enabled", "sensitive"}
-IMPORT_KEYS = {"name", "tol", "angtol", "mode", "material", "color", "position", "rotation", "units", "sha", "cad", "sensitive"}
-OVERRIDE_KEYS = {"material", "color", "mode", "tol", "angtol", "offset", "rotate", "enabled", "sensitive"}
+PLACEMENT_KEYS = {"position", "rotation", "material", "color", "enabled", "sensitive", "stepmax"}
+IMPORT_KEYS = {"name", "tol", "angtol", "mode", "material", "color", "position", "rotation", "units", "sha", "cad", "cadv", "sensitive", "stepmax"}
+OVERRIDE_KEYS = {"material", "color", "mode", "tol", "angtol", "offset", "rotate", "enabled", "sensitive", "stepmax"}
 SENSITIVE = ("none", "edep", "virtual")    # virtual: every crossing is recorded (VirtualOutput), as for virtualdetector
 MODES = ("auto", "exact", "mesh")
 DEFAULT_TOL = 0.01           # mm
@@ -62,6 +62,13 @@ class CadCache:
             if not cad.ocp_available():
                 raise CompileError("STEP import needs OpenCASCADE: pip install cadquery-ocp-novtk")
             data, warns = cad.read_step(path)
+            # each solid's own geometry, hashed as read (before meshing): the meshes of parts a CAD revision did
+            # not change are found again in the cache, wherever the part now is
+            by_key = {}
+            for sol in data:
+                if sol.shape_key not in by_key:
+                    by_key[sol.shape_key] = cad.shape_digest(sol.shape)
+                sol.content = by_key[sol.shape_key]
         elif fmt_ == "gdml":
             from . import gdml
             data, warns = gdml.read(path), []
@@ -72,9 +79,12 @@ class CadCache:
         return entry
 
     def mesh(self, digest, solid, tol, angtol):
-        """-> (simulation Mesh, report, display Mesh or None)"""
+        """-> (simulation Mesh, report, display Mesh or None). STEP solids are keyed by their own B-rep (content),
+        the others by the file digest and their key in the file."""
         import json
-        key = f"v{CACHE_VERSION}-{digest[:16]}-{solid.shape_key.replace(':', '_').replace('#', '_')}-{tol:g}-{angtol:g}"
+        content = getattr(solid, "content", None)
+        key = (f"v{CACHE_VERSION}-c{content[:32]}-{tol:g}-{angtol:g}" if content else
+               f"v{CACHE_VERSION}-{digest[:16]}-{solid.shape_key.replace(':', '_').replace('#', '_')}-{tol:g}-{angtol:g}")
         if key in self.meshes:
             return self.meshes[key]
         if self.cache_dir:
@@ -101,13 +111,13 @@ class CadCache:
         return self.meshes[key]
 
     def brep_tolerance(self, digest, solid):
-        key = (digest, solid.shape_key)
+        key = getattr(solid, "content", None) or (digest, solid.shape_key)
         if key not in self.tolerances:
             self.tolerances[key] = cad.brep_tolerance(solid.shape)
         return self.tolerances[key]
 
     def recognize(self, digest, solid):
-        key = (digest, solid.shape_key)
+        key = getattr(solid, "content", None) or (digest, solid.shape_key)
         if key not in self.recognized:
             self.recognized[key] = cad.recognize(solid.shape)
         return self.recognized[key]
@@ -214,9 +224,10 @@ def compile_text(text, path, params=None, cache=None):
                         continue            # command-line values win
                     m.params[a.key] = expr.evaluate_param(a.value, m.params)
             elif cmd == "world":
-                check_keys(st, {"material", "size", "margin"})
+                check_keys(st, {"material", "size", "margin", "stepmax"})
                 m.world.update(material=st.value("material", "G4_Galactic"), line=st.line,
-                               size=vec(st, "size", 3), margin=num(st, "margin", "50"))
+                               size=vec(st, "size", 3), margin=num(st, "margin", "50"),
+                               stepmax=_stepmax(m, st.get("stepmax"), diag), stepmax_node=st.get("stepmax"))
             elif cmd == "material":
                 _material(st, m, diag)
             elif cmd in ("part", "virtualdetector"):
@@ -244,6 +255,7 @@ def compile_text(text, path, params=None, cache=None):
                 dflt = [0.2, 0.75, 0.95, 0.35] if group == "detectors" else materials.display_color(mat, materials.density_of(mat, m.materials))
                 m.placements.append(Placement(
                     id=name, name=name, kind=shape, group=group, line=st.line, solid=key, sensitive=sens,
+                    stepmax=_stepmax(m, st.get("stepmax"), diag), stepmax_node=st.get("stepmax"),
                     transform=transform_of(st), material=mat,
                     color=color_of(st, dflt), default_color=dflt, color_set=st.get("color") is not None,
                     enabled=(expr.evaluate(en.value, m.params) != 0) if en else True,
@@ -309,12 +321,13 @@ def compile_text(text, path, params=None, cache=None):
                     raise ExprError("stepmax must be > 0 (mm)")
                 m.physics = {"list": st.positional[0].value if st.positional else "FTFP_BERT", "stepmax": sm, "line": st.line}
             elif cmd == "output":
-                check_keys(st, {"dir", "virtual", "edep", "trigger", "format"})
+                check_keys(st, {"dir", "virtual", "edep", "trigger", "decays", "seeds", "format"})
                 if st.value("format", "root") not in ("root", "csv"):
                     raise ExprError("output format: root or csv")
                 m.output = {"dir": expr.substitute(st.value("dir", ""), m.params) or None, "line": st.line, "format": st.value("format", "root"),
                             "virtual": num(st, "virtual", "1") != 0, "edep": num(st, "edep", "1") != 0,
-                            "trigger": num(st, "trigger", "1") != 0}
+                            "trigger": num(st, "trigger", "1") != 0, "decays": _decays(expr.substitute(st.value("decays", "mu+,mu-"), m.params)),
+                            "seeds": num(st, "seeds", "0") != 0}
             elif cmd == "run":
                 check_keys(st, {"events", "threads", "seed", "tracks"})
                 ev, th, tr = num(st, "events", "1000"), num(st, "threads", "1"), num(st, "tracks", "20")
@@ -341,6 +354,7 @@ def compile_text(text, path, params=None, cache=None):
         if not st.__dict__.get("_used"):
             diag("warning", st.positional[0], f"override '{st.positional[0].value}' matches no imported part")
     _resolve_triggers(m, pending_triggers)
+    _check_step_limits(m, diag)
 
     # materials: every solid needs a known one (precision: no silent vacuum)
     missing = [p for p in m.placements if p.material is None and p.enabled]
@@ -518,6 +532,54 @@ def _profile_onset(path):
         if i != 0:
             return pts[k - 1][0] if k > 0 else t
     return None
+
+
+def _decays(text):
+    """output decays=: the particles whose decays DecayOutput records; 0 or none: no DecayOutput"""
+    if text.strip().lower() in ("0", "none", "off"):
+        return []
+    return _particle_list(text, "decays")
+
+
+def _stepmax(m, node, diag):
+    """stepmax= of a part, import, override or the world: a step limit in mm, or None. Evaluated once per value
+    (an import's limit applies to all its parts, and an error is reported once)."""
+    if node is None:
+        return None
+    memo = m.__dict__.setdefault("_stepmax_memo", {})
+    if id(node) in memo:
+        return memo[id(node)][1]
+    v = None
+    try:
+        v = float(expr.evaluate(node.value, m.params))
+        if not v > 0:
+            raise ExprError("stepmax must be > 0 (mm)")
+    except ExprError as e:
+        diag("error", node, str(e))
+        v = None
+    memo[id(node)] = (node, v)             # keeps node alive, so its id stays unique
+    return v
+
+
+def effective_stepmax(own, default):
+    """The step limit Geant4 applies: the finer of a volume's own limit and the physics default (a volume's own
+    limit can only make steps shorter, so no setting loses detail by accident). None: no limit."""
+    vals = [v for v in (own, default) if v is not None]
+    return min(vals) if vals else None
+
+
+def _check_step_limits(m, diag):
+    """A volume's own stepmax that is not finer than `physics stepmax` has no effect: say so, once per value."""
+    default = (m.physics or {}).get("stepmax")
+    if default is None:
+        return
+    seen = set()
+    for holder in [m.world] + [p.__dict__ for p in m.placements]:
+        own, node = holder.get("stepmax"), holder.get("stepmax_node")
+        if own is not None and own >= default and node is not None and id(node) not in seen:
+            seen.add(id(node))
+            diag("warning", node, f"stepmax={own:g} mm is not finer than physics stepmax={default:g} mm: the finer limit applies "
+                                  f"(a volume's own limit can only make steps shorter)")
 
 
 def _particle_list(text, what):
@@ -736,7 +798,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
         diag("warning", st, w)
     imp = {"id": iname, "file": rel, "abs": path, "format": fmt_, "sha": digest, "pinned": pin.value if pin else None,
            "pin_ok": pin_ok, "line": st.line, "tol": tol, "angtol": angtol, "mode": mode, "mtime": mtime, "size": size,
-           "read_seconds": secs, "cad": st.value("cad"), "transform": T_imp.as_dict(), "parts": 0,
+           "read_seconds": secs, "cad": st.value("cad"), "cadv": st.value("cadv"), "transform": T_imp.as_dict(), "parts": 0,
            "ntri": 0, "worst_deviation": 0.0, "tol_misses": 0, "not_watertight": 0, "exact": 0, "max_dvol_pct": 0.0,
            "max_brep_tolerance": 0.0, "coarse_cad": 0}
     m.imports.append(imp)
@@ -849,8 +911,10 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
         if rep.get("brep_volume") and rep.get("mesh_volume"):
             dv = 100 * (rep["mesh_volume"] - rep["brep_volume"]) / rep["brep_volume"]
             rep["dvol_pct"] = dv
+        sm_node = o["stepmax"][0] if "stepmax" in o else st.get("stepmax")
         m.placements.append(Placement(
             id=pid, name=pid.split("/")[-1], kind=rep["type"], group="solids", line=st.line, solid=solid_key, sensitive=sens,
+            stepmax=_stepmax(m, sm_node, diag), stepmax_node=sm_node,
             transform=G, material=material, color=color, enabled=enabled, default_color=dflt, color_set=bool(default_color) or "color" in o,
             source={"type": "cad", "import": iname, "line": st.line,
                     "override_lines": sorted({ost.line for (_, ost) in o.values()})},
@@ -979,7 +1043,7 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
         world["size"] = [2 * wsol["dx"], 2 * wsol["dy"], 2 * wsol["dz"]]
     imp = {"id": iname, "file": rel, "abs": path, "format": "gdml", "sha": digest, "pinned": pin.value if pin else None,
            "pin_ok": pin_ok, "line": st.line, "tol": tol, "angtol": angtol, "mode": "exact", "mtime": mtime, "size": size,
-           "read_seconds": secs, "cad": st.value("cad"), "transform": T_imp.as_dict(), "parts": 0,
+           "read_seconds": secs, "cad": st.value("cad"), "cadv": st.value("cadv"), "transform": T_imp.as_dict(), "parts": 0,
            "ntri": 0, "worst_deviation": 0.0, "tol_misses": 0, "not_watertight": 0, "exact": 0, "max_dvol_pct": 0.0,
            "max_brep_tolerance": 0.0, "coarse_cad": 0, "world": world, "materials": {}, "solid_types": []}
     m.imports.append(imp)
@@ -1075,8 +1139,10 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
                 color = color_of(o["color"][1], color)
             except ExprError as e:
                 diag("error", o["color"][0], str(e))
+        sm_node = o["stepmax"][0] if "stepmax" in o else st.get("stepmax")
         m.placements.append(Placement(
             id=pid, name=p["name"], kind=node["type"], group="solids", line=st.line, solid=solid_key, sensitive=sens,
+            stepmax=_stepmax(m, sm_node, diag), stepmax_node=sm_node,
             transform=T_imp @ F, material=material, color=color, enabled=enabled, default_color=dflt, color_set=bool(default_color) or "color" in o,
             parent=finals[parent][0] if parent is not None else None,
             local=(Fp.inverse() @ F) if parent is not None else None,
@@ -1188,6 +1254,9 @@ def describe(p, m):
         if r.get("display_ntri"):
             lines.append(f"shown with a lighter display mesh ({r['display_ntri']} triangles, {r['display_deviation']:.3f} mm); simulated with the mesh above")
     lines.append(f"material {p.material or '— none —'}" + ({"edep": " · sensitive: energy deposit (DetectorOutput)", "virtual": " · virtual detector (VirtualOutput)"}.get(getattr(p, "sensitive", "none"), "")))
+    sm = effective_stepmax(getattr(p, "stepmax", None), (m.physics or {}).get("stepmax"))
+    if sm is not None:
+        lines.append(f"step limit {sm:g} mm" + (" (its own)" if getattr(p, "stepmax", None) == sm else " (physics stepmax)"))
     lines.append(f"centre ({', '.join(str(_num(x)) for x in _centre(p, m))}) mm")
     if p.cad:
         lines.append(f"from {p.cad['import']} (line {p.line})" + ("   MOVED FROM CAD" if p.cad["deviates"] else ""))
@@ -1239,7 +1308,9 @@ def scene(m, title, path):
             "material_color": materials.display_color(p.material, materials.density_of(p.material, m.materials)),
             "default_color": [float(c) for c in getattr(p, "default_color", p.color)], "color_set": getattr(p, "color_set", False),
             "kill": 0, "info": describe(p, m), "source": p.source, "rep": {k: v for k, v in p.rep.items() if not k.startswith("_")},
-            "cad": p.cad, "material_error": getattr(p, "material_error", False), "sensitive": getattr(p, "sensitive", "none")})
+            "cad": p.cad, "material_error": getattr(p, "material_error", False), "sensitive": getattr(p, "sensitive", "none"),
+            "stepmax": getattr(p, "stepmax", None),
+            "stepmax_effective": effective_stepmax(getattr(p, "stepmax", None), (m.physics or {}).get("stepmax"))})
     solids = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in m.solids.items()}
     beams = []
     for b in m.beams:
@@ -1261,7 +1332,7 @@ def scene(m, title, path):
         "ignored": {}, "zplane_half_mm": 70.0, "beam_arrow_mm": 60.0, "marker_mm": 30.0,
         "imports": [{k: v for k, v in i.items() if k != "abs"} for i in m.imports],
         "materials": {k: {kk: vv for kk, vv in v.items()} for k, v in m.materials.items()},
-        "world": m.world, "beam": [{k: (v.as_dict() if isinstance(v, Transform) else v) for k, v in b.items() if k != "path"} for b in m.beams], "fields": [_field_scene(f) for f in m.fields], "trajectories": {"colors": (m.trajectories or {}).get("colors", {})}, "spin": m.spin,
+        "world": {k: v for k, v in m.world.items() if k != "stepmax_node"}, "physics_stepmax": (m.physics or {}).get("stepmax"), "beam": [{k: (v.as_dict() if isinstance(v, Transform) else v) for k, v in b.items() if k != "path"} for b in m.beams], "fields": [_field_scene(f) for f in m.fields], "trajectories": {"colors": (m.trajectories or {}).get("colors", {})}, "spin": m.spin,
         "physics": m.physics, "run": m.run, "output": m.output,
         "diagnostics": [d.as_dict() for d in m.diagnostics],
     }

@@ -29,7 +29,7 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
 ```sh
 ./acc example demo                 # a demo project: a synthetic CAD assembly + demo.acc
 ./acc gui demo/demo.acc            # the GUI: open http://127.0.0.1:8765
-./acc run demo/demo.acc            # simulate: demo/results/demo/DetectorOutput.root
+./acc run demo/demo.acc            # simulate (no GUI): demo/results/demo/DetectorOutput.root
 ./acc run demo/demo.acc --check    # build the geometry in Geant4 and look for overlaps
 ./acc compile demo/demo.acc --parts
 ./acc export demo/demo.acc --format step
@@ -47,7 +47,16 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
     - the eye icon and double-click hide and show parts (view only).
   - **Material:** Ctrl+Shift+Click opens the picker (Geant4's NIST materials plus your own) for the whole selection.
   - **Move/rotate:** **G**/**R** move the selection as a group (snapping relative to the start), or type values in the panel.
-  - **Right-click a part** (in the view or the list) for its menu: material, colour, placement (position/rotation, or offset/rotate for CAD parts), geometry mode, include in the simulation, view opacity, move/rotate, hide, isolate. On empty space: the section view.
+  - **Edit mode** (**E**, or *edit* in the view):
+    - **drag** a part, or the whole selection, in the view plane; hold **X**, **Y** or **Z** to move along one axis; steps on a grid (0.01–10 mm) relative to the start;
+    - **mate**, as in CAD, on the exact geometry: click a feature of the part to move, then the feature to put it against. A planar face, a cylinder or cone axis, or with **Shift** a circular edge or a vertex. Plane–plane is *flush* (with a gap; *flip* makes them aligned), axis–axis *concentric* (two circular edges also share their centre), point–point *coincident*, and a point on a plane or an axis. The part moves only as far as the mate requires, computed in double precision; a selected group moves together;
+    - **add parts**: drag a box, tube, cone, sphere or virtual detector from the palette onto a face (it sits on the face) or into the view; you choose its material first (no silent vacuum). It is previewed until kept;
+    - **Ctrl+D** duplicates parts, **Delete** removes them (CAD parts are excluded from the simulation instead);
+    - **drop a STEP, STL or GDML file** onto the view. It is saved into `imports/` next to the `.acc` file (never over a file) and becomes a new import or a new version of an existing one;
+    - **Ctrl+Z** / **Ctrl+Shift+Z** undo and redo.
+
+    Every edit is a pending change, reviewed in the Code tab before it is written.
+  - **Right-click a part** (in the view or the list) for its menu: material, colour, placement (position/rotation, or offset/rotate for CAD parts), geometry mode, step limit, include in the simulation, view opacity, move/rotate, hide, isolate. On empty space: the section view.
   - **Colours:** pick one from the palette (Qt's basic colours, as in Geant4's Qt GUI), a spectrum or a hex code. It becomes a reviewed edit (`color="#rrggbb"` on the part or its `override`), so the model reopens in the same colours. Without one, a part has its CAD file's colour, else its material's.
   - **Section view:** right-click on empty space.
   - **The panel** can be resized by dragging its edge.
@@ -57,14 +66,25 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
     - **Shift+click** snaps to the centre of a circular edge or the axis of a cylinder/cone.
   - **Geant4:**
     - *Run* simulates the saved file and draws the trajectories of the first events (`run tracks=N`), in front of the geometry and coloured by charge as in Geant4 (positive blue, negative red, neutral green). The particle list beside them works like the parts list: the eye hides a particle, Ctrl+click shows only it, right-click sets its colour (kept in the code as `trajectories colors=`); one event at a time on request. A later geometry check keeps them.
+    - *Replay EventID* re-simulates one event of the last run alone, with all its trajectories: every event has its own seed, so it is exactly the same event (picking an event in the track list fills in its EventID). *Back to the run* shows the run's trajectories again.
     - *Check geometry* lists every pair of overlapping volumes with its depth. Click one to isolate the pair, with the deepest point marked.
   - **Fields:** field maps and field regions are outlined in the view and listed in the panel. The *field* measure mode gives the field at a clicked or typed point and time, and *field along this line* plots it along any measured distance (copyable as CSV). The values come from the runner's own code.
 - **Code** — the `.acc` source with live checking. Changes made in the 3D view appear as **Before / After** sub-tabs with the changed lines in magenta, plus *Keep all / Review one by one / Discard all*. Nothing is written to the file before that.
-- **CAD** — every import's measured accuracy (deviation, volume difference, watertightness, and the CAD file's own tolerance). It also offers *Open in CAD*, *Pin this version*, detection of CAD files changed on disk with a part-by-part change report, and exports of the geometry as simulated (STEP or STL).
+- **CAD** — every import's measured accuracy (deviation, volume difference, watertightness, and the CAD file's own tolerance). It also offers *Open in CAD*, *Pin this version*, detection of CAD files changed on disk with a part-by-part change report, and exports of the geometry as simulated (STEP or STL). With an Onshape link (`cad=`), it can check, **read-only**, whether the Onshape document changed, propose Onshape's materials as Geant4 materials, and compare Onshape's part volumes with the imported geometry (see [docs/acc-format.md](docs/acc-format.md), "Onshape").
 
 ## The runner
 
 `runner/` (C++, built by `./acc build`) is a generic Geant4 program. The compiler writes the geometry package from the same model the GUI shows; the runner reads it and needs no Python, so it runs on clusters. Its output and the `.acc` language are described in [docs/acc-format.md](docs/acc-format.md).
+
+**Large runs go without the GUI**, like a Geant4 batch job, and write ROOT files (`DetectorOutput.root`):
+
+```sh
+./acc run model.acc --events 1000000 --threads 32 --tracks 0                    # one big run
+./acc run model.acc --seed 42 --events 250000 --event-offset 250000 --output out/job1   # one job of a split run
+./acc run model.acc --output out/job1 --event 312345                            # one event again, all its trajectories
+```
+
+Every event is seeded from the run seed and its EventID, so results do not depend on the number of threads, jobs with the same seed and consecutive offsets add up to exactly one run, and any event can be replayed. Besides the detector trees, `DecayOutput` records muon decays (or any particle's, `output decays=`).
 
 ## Tests
 
