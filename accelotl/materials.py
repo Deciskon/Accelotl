@@ -20,6 +20,22 @@ def nist():
     return _NIST
 
 
+_COMP = None
+
+
+def nist_compositions():
+    """Geant4's NIST materials as Geant4 builds them ({"materials": {name: {...}}, "elements": {name: {...}}}); written by
+    `accrun --nist-dump accelotl/data/nist_compositions.json` (elements with isotopes, mass fractions, density g/cm3,
+    state, temperature K, pressure Pa, mean excitation energy eV)"""
+    global _COMP
+    if _COMP is None:
+        path = os.path.join(os.path.dirname(__file__), "data", "nist_compositions.json")
+        with open(path) as f:
+            d = json.load(f)
+        _COMP = {"geant4": d["geant4"], "materials": {m["name"]: m for m in d["materials"]}, "elements": d["elements"]}
+    return _COMP
+
+
 def is_known(name, user_materials):
     return name in user_materials or name in nist()
 

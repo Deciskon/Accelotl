@@ -12,8 +12,8 @@
     <div class="brand">Accelotl</div>
     <div class="file" id="filePath"></div>
     <nav class="tabs" role="tablist" aria-label="views">
-      <button type="button" role="tab" data-tab="cad" aria-selected="false">CAD<span class="dot" id="cadDot" hidden></span></button>
-      <button type="button" role="tab" data-tab="sim" aria-selected="true">Simulation</button>
+      <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects<span class="dot" id="projDot" hidden></span></button>
+      <button type="button" role="tab" data-tab="sim" aria-selected="true">GUI</button>
       <button type="button" role="tab" data-tab="code" aria-selected="false">Code<span class="dot" id="codeDot" hidden></span></button>
     </nav>
     <div class="status" id="status" title="show the diagnostics">loading…</div>
@@ -21,7 +21,7 @@
     <button class="btn" id="themeBtn" type="button" title="theme: auto / light / dark">◐</button>
   </header>
   <main>
-    <!-- ================= Simulation ================= -->
+    <!-- ================= GUI (the 3D view) ================= -->
     <section class="tab" id="tab-sim">
       <aside class="panel" id="simPanel">
         <header><h1 id="title"></h1><p class="sub" id="subtitle"></p></header>
@@ -214,37 +214,103 @@
       </div>
     </section>
 
-    <!-- ================= CAD ================= -->
-    <section class="tab" id="tab-cad" hidden>
-      <div class="cad">
-        <div class="card">
-          <h2>Imported CAD files</h2>
-          <p>Accelotl measures every mesh against the exact CAD surface; the numbers below are measurements, not settings. <b>Pin</b> records the file's checksum in the code, so a changed CAD file is caught before it silently changes a simulation.</p>
-          <div style="overflow:auto"><table id="impTable"></table></div>
+    <!-- ================= Projects ================= -->
+    <section class="tab" id="tab-projects" hidden>
+      <div class="projects">
+        <aside class="pnav">
+          <button class="btn primary" id="pjNew" type="button">New project</button>
+          <button class="btn" id="pjOpenFile" type="button" title="open any .acc file (it is added to the list)">Open a file…</button>
+          <nav class="pfilters" id="pjFilters">
+            <button type="button" data-f="all" aria-pressed="true">All projects <span class="n"></span></button>
+            <button type="button" data-f="pinned" aria-pressed="false">Pinned <span class="n"></span></button>
+            <button type="button" data-f="archived" aria-pressed="false">Archived <span class="n"></span></button>
+            <button type="button" data-f="trash" aria-pressed="false">Trash <span class="n"></span></button>
+          </nav>
+          <p class="eyebrow">folders</p>
+          <div class="pfolders" id="pjFolders"></div>
+          <button class="btn sm" id="pjAddFolder" type="button" title="every .acc file in this folder and its subfolders is listed">Add a folder…</button>
+          <p class="v pnote" id="pjRegistry"></p>
+        </aside>
+        <div class="psplit" id="pjSplitL" role="separator" aria-orientation="vertical" aria-label="sidebar width" title="drag: width · double-click: default"></div>
+        <div class="pmain">
+          <div class="pbar">
+            <h2 id="pjTitle">All projects</h2>
+            <input type="search" id="pjSearch" placeholder="search projects…" spellcheck="false" aria-label="search projects">
+          </div>
+          <table class="ptable" id="pjTable"></table>
+          <p class="v" id="pjEmpty" hidden></p>
+
+          <h2 class="psec">Open project · CAD files <span class="v" id="pjOpenName"></span></h2>
+          <div class="card">
+            <p>Accelotl measures every mesh against the exact CAD surface; the numbers below are measurements, not settings. <b>Lock version</b> records the file's checksum in the code (<code>sha=</code>), so a changed CAD file is caught before it silently changes a simulation.</p>
+            <div style="overflow:auto"><table id="impTable"></table></div>
+          </div>
+          <div class="card" id="cadChange" hidden>
+            <h2 id="cadChangeTitle"></h2>
+            <p id="cadChangeText"></p>
+            <div style="overflow:auto;max-height:40vh"><table id="cadChangeTable"></table></div>
+            <div class="actions" style="margin-top:10px"><button class="btn loud" id="cadUseNew" type="button">Use the new version</button></div>
+          </div>
+          <div class="card" id="onshapeBox" hidden>
+            <h2 id="onshapeTitle"></h2>
+            <p id="onshapeText"></p>
+            <div style="overflow:auto;max-height:45vh"><table id="onshapeTable"></table></div>
+            <div class="actions" style="margin-top:10px" id="onshapeActions"></div>
+          </div>
         </div>
-        <div class="card" id="cadChange" hidden>
-          <h2 id="cadChangeTitle"></h2>
-          <p id="cadChangeText"></p>
-          <div style="overflow:auto;max-height:40vh"><table id="cadChangeTable"></table></div>
-          <div class="actions" style="margin-top:10px"><button class="btn loud" id="cadUseNew" type="button">Use the new version</button></div>
-        </div>
-        <div class="card" id="onshapeBox" hidden>
-          <h2 id="onshapeTitle"></h2>
-          <p id="onshapeText"></p>
-          <div style="overflow:auto;max-height:45vh"><table id="onshapeTable"></table></div>
-          <div class="actions" style="margin-top:10px" id="onshapeActions"></div>
-        </div>
-        <div class="card">
-          <h2>Export the geometry as simulated</h2>
-          <p><b>STEP</b>: every part at its simulated placement, CAD parts with their exact shape. Open it in your CAD tool on top of the master model to see any difference. <b>STL</b>: the triangle meshes the simulation uses.</p>
-          <div class="actions"><button class="btn" id="expStep" type="button">Export STEP</button><button class="btn" id="expStl" type="button">Export STL</button></div>
-          <div class="exports" id="exports"></div>
-        </div>
-        <div class="card">
-          <h2>Your CAD tool</h2>
-          <p id="cadTool"></p>
-          <p>For an online tool such as Onshape, add the document link to the import line (<code>import file.step cad=https://cad.onshape.com/documents/…</code>); <b>Open in CAD</b> then opens it in the browser.</p>
-        </div>
+        <div class="psplit" id="pjSplitR" role="separator" aria-orientation="vertical" aria-label="sidebar width" title="drag: width · double-click: default"></div>
+        <aside class="pside">
+          <section class="card">
+            <h2>Import</h2>
+            <p>A file becomes a new project, <code>NAME/NAME.acc</code>, with the file kept in <code>NAME/cad/</code>. CAD and GDML files are imported as they are; a G4beamline file is converted to <code>.acc</code> statements.</p>
+            <div class="pfmt"><label for="pjImpKind">type</label><select id="pjImpKind" title="the kind of file to choose (a dropped file can be any of them)">
+              <option value="all">any of these</option>
+              <optgroup label="CAD">
+                <option value="cad">CAD: any format</option>
+                <option value="step">STEP (.step, .stp) · exact</option>
+                <option value="iges">IGES (.igs, .iges) · exact</option>
+                <option value="brep">BREP (.brep) · exact</option>
+                <option value="stl">STL · triangles</option>
+                <option value="3mf">3MF · triangles</option>
+                <option value="obj">OBJ · triangles</option>
+                <option value="ply">PLY · triangles</option>
+              </optgroup>
+              <option value="gdml">GDML (Geant4)</option>
+              <option value="g4bl">G4beamline (.g4bl)</option>
+            </select></div>
+            <div class="pdrop" id="pjDrop" tabindex="0">Drop a file here, <button class="btn sm" id="pjChoose" type="button">upload…</button> or <button class="btn sm" id="pjChooseDisk" type="button" title="a file on this machine, read in place: a .g4bl file then finds the .tess and beam files next to it, and large CAD files are copied instead of uploaded">choose on disk…</button>
+              <input type="file" id="pjFile" hidden></div>
+            <div id="pjImportForm" hidden>
+              <div class="v" id="pjImpFile" style="margin:8px 0 6px;word-break:break-all"></div>
+              <div class="field"><span>name</span><input type="text" id="pjImpName" spellcheck="false"></div>
+              <div class="field"><span>folder</span><select id="pjImpFolder"></select></div>
+              <div class="field" id="pjImpMatRow"><span>material</span><button class="btn mat" id="pjImpMat" type="button">choose…</button></div>
+              <div class="field" id="pjImpUnitsRow"><span>units</span><select id="pjImpUnits"><option>mm</option><option>cm</option><option>m</option><option value="inch">in</option></select></div>
+              <div class="field" id="pjImpTolRow" title="the largest allowed distance between a mesh and the exact surface (measured for every part)"><span>tol (mm)</span><input type="text" id="pjImpTol" value="0.01" spellcheck="false"></div>
+              <div class="actions" style="margin-top:8px"><button class="btn" id="pjImpCancel" type="button">Cancel</button><button class="btn primary" id="pjImpGo" type="button">Create project</button></div>
+            </div>
+            <div class="v" id="pjImpState"></div>
+            <div id="pjImpResult" hidden></div>
+          </section>
+          <section class="card">
+            <h2>Export <span class="v" id="pjExpName"></span></h2>
+            <p id="pjExpWhat">The selected project's geometry as simulated (its saved file). Click a project in the list to select it.</p>
+            <div class="pexp">
+              <span class="pk">CAD</span>
+              <div class="pexpc"><select id="expCadFmt" aria-label="CAD format">
+                  <optgroup label="exact shapes (B-rep)"><option value="step">STEP</option><option value="iges">IGES</option><option value="brep">BREP</option></optgroup>
+                  <optgroup label="triangles"><option value="stl">STL</option><option value="3mf">3MF</option><option value="obj">OBJ</option><option value="ply">PLY</option></optgroup>
+                </select><button class="btn" id="expCad" type="button">Export</button></div>
+              <span></span><span class="v" id="expCadWhat"></span>
+              <span class="pk">GDML</span><div class="pexpc"><button class="btn" id="expGdml" type="button">Export</button>
+                <label class="mini" title="ROOT-compatible: the Geant4 solids ROOT's GDML reader does not know (multi-unions, generic polycones) are written as the same shapes made of solids it does know (unions, polycones). Geant4 reads the file too."><input type="checkbox" id="expGdmlRoot"> ROOT-compatible</label></div>
+              <span></span><span class="v">the geometry as Geant4 builds it: solids, nesting and every material in full (for other Geant4 applications and ROOT)</span>
+              <span class="pk">G4beamline</span><div class="pexpc"><button class="btn" id="expG4bl" type="button">Export</button></div>
+              <span></span><span class="v">every part as an element and place, with the materials, beam and physics (fields are listed as comments)</span>
+            </div>
+            <div class="exports" id="exports"></div>
+          </section>
+        </aside>
       </div>
     </section>
   </main>
@@ -260,9 +326,34 @@
     <div id="dropNew">
       <div class="field" style="margin-top:6px"><span>name</span><input type="text" id="dropName" spellcheck="false"></div>
       <div class="field" style="margin-top:6px" id="dropMatRow"><span>material</span><button class="btn mat" id="dropMat" type="button">choose…</button></div>
-      <div class="field" style="margin-top:6px" id="dropUnitsRow"><span>units</span><select id="dropUnits"><option>mm</option><option>cm</option><option>m</option><option>in</option></select></div>
+      <div class="field" style="margin-top:6px" id="dropUnitsRow"><span>units</span><select id="dropUnits"><option>mm</option><option>cm</option><option>m</option><option value="inch">in</option></select></div>
     </div>
     <div class="row"><button class="btn" id="dropCancel" type="button">Cancel</button><button class="btn loud" id="dropOk" type="button">Propose (review in the code)</button></div>
+  </div>
+</div>
+<div class="modal" id="unsavedModal" hidden role="dialog" aria-modal="true" aria-labelledby="unsavedTitle">
+  <div class="box" style="width:min(520px, 94vw)">
+    <div class="eyebrow">unsaved changes</div>
+    <div class="label" id="unsavedTitle"></div>
+    <p class="v" id="unsavedText"></p>
+    <div class="row"><button class="btn" id="unsavedCancel" type="button">Cancel</button><button class="btn" id="unsavedDiscard" type="button">Don't Save and Exit</button><button class="btn primary" id="unsavedSave" type="button">Save and Exit</button></div>
+  </div>
+</div>
+<div class="modal" id="newModal" hidden role="dialog" aria-modal="true" aria-labelledby="newTitle">
+  <div class="box" style="width:min(520px, 94vw)">
+    <div class="eyebrow" id="newTitle">new project</div>
+    <div class="field" style="margin-top:8px"><span>name</span><input type="text" id="newName" spellcheck="false"></div>
+    <div class="field" style="margin-top:6px"><span>folder</span><select id="newFolder"></select></div>
+    <p class="v" id="newWhere"></p>
+    <div class="row"><button class="btn" id="newCancel" type="button">Cancel</button><button class="btn primary" id="newOk" type="button">Create</button></div>
+  </div>
+</div>
+<div class="modal" id="browseModal" hidden role="dialog" aria-modal="true" aria-labelledby="browseTitle">
+  <div class="box" style="width:min(640px, 94vw)">
+    <div class="eyebrow" id="browseTitle"></div>
+    <div class="row" style="justify-content:flex-start;margin:6px 0 8px"><button class="btn sm" id="browseUp" type="button" title="parent folder">↑</button><input type="text" id="browsePath" spellcheck="false" class="bpath" aria-label="folder"><button class="btn sm" id="browseGo" type="button">Go</button></div>
+    <div class="blist" id="browseList"></div>
+    <div class="row"><button class="btn" id="browseCancel" type="button">Cancel</button><button class="btn primary" id="browseOk" type="button"></button></div>
   </div>
 </div>
 <div class="modal" id="reviewModal" hidden role="dialog" aria-modal="true" aria-labelledby="rvTitle">

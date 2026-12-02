@@ -9,6 +9,7 @@ Endpoints, parameters, JSON fields and the request signature follow Onshape's of
 (onshape-client 1.6.3, generated from Onshape's API specification). Two things that client does not state are checked
 when the data arrive instead of being assumed: mass-property values may be [nominal, min, max] triples (the median is
 the nominal value either way), and volumes are expected in m^3 (the volume check reports it if the ratio says else).
+Both held on a real assembly (2026-12-01: the median Accelotl/Onshape volume ratio was 0.99999).
 
 Credentials: environment ACCELOTL_ONSHAPE_ACCESS_KEY and ACCELOTL_ONSHAPE_SECRET_KEY, or {"onshape": {"access_key",
 "secret_key"}} in ~/.config/accelotl/config.json. Accelotl never writes them anywhere, and only sends signed requests
@@ -23,11 +24,14 @@ import os
 import re
 import secrets
 import string
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 READ_PATHS = [re.compile(p) for p in (
+    r"^/api/documents$",                                   # the documents the keys can see (names, ids)
+    r"^/api/documents/\w+$",                               # one document (its main workspace)
     r"^/api/documents/d/\w+/[wv]/\w+/currentmicroversion$",
     r"^/api/documents/d/\w+/versions$",
     r"^/api/documents/d/\w+/[wvm]/\w+/elements$",
@@ -71,13 +75,13 @@ class Client:
     """Signed GET requests to the read endpoints only."""
     CTYPE = "application/json"
 
-    def __init__(self, base, keys, timeout=30, _testing=False):
+    def __init__(self, base, keys, timeout=10, retries=4, _testing=False):
         if not _testing and not re.match(r"^https://[A-Za-z0-9.-]+\.onshape\.com$", base):
             raise OnshapeError(f"not an Onshape server: {base}")
         if not keys:
             raise OnshapeError("no Onshape API keys: set ACCELOTL_ONSHAPE_ACCESS_KEY and ACCELOTL_ONSHAPE_SECRET_KEY, "
                                "or \"onshape\": {\"access_key\": ..., \"secret_key\": ...} in ~/.config/accelotl/config.json")
-        self.base, self.keys, self.timeout = base.rstrip("/"), keys, timeout
+        self.base, self.keys, self.timeout, self.retries = base.rstrip("/"), keys, timeout, retries
 
     def get(self, path, query=None):
         if not any(p.match(path) for p in READ_PATHS):
@@ -89,17 +93,39 @@ class Client:
         req = urllib.request.Request(self.base + path + ("?" + qs if qs else ""), method="GET", headers={
             "Date": date, "On-Nonce": nonce, "Authorization": f"On {self.keys[0]}:HmacSHA256:{sig}",
             "Content-Type": self.CTYPE, "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return json.loads(r.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            raise OnshapeError(f"Onshape answered {e.code} for {path}" + (": check the API keys" if e.code in (401, 403) else "")) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise OnshapeError(f"cannot reach {self.base} ({getattr(e, 'reason', e)}): is it allowed by this machine's "
-                               f"firewall?") from None
+        for attempt in range(self.retries + 1):     # reads are safe to repeat: retry a failed connection
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                raise OnshapeError(f"Onshape answered {e.code} for {path}" + (": check the API keys" if e.code in (401, 403) else "")) from None
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if attempt == self.retries:
+                    raise OnshapeError(f"cannot reach {self.base} ({getattr(e, 'reason', e)}): is it allowed by this machine's "
+                                       f"firewall (all of its addresses)?") from None
+                time.sleep(2)
 
 
 # --------------------------------------------------------------------------- what Accelotl reads
+
+def document(client, did):
+    """-> dict(name, id, workspace): the document and its main (default) workspace"""
+    d = client.get(f"/api/documents/{did}") or {}
+    return {"name": d.get("name"), "id": d.get("id", did), "workspace": (d.get("defaultWorkspace") or {}).get("id")}
+
+
+def elements(client, did, wvm, wvmid):
+    """the tabs of a document -> [dict(name, id, type)] (type: PARTSTUDIO, ASSEMBLY, ...)"""
+    return [{"name": e.get("name"), "id": e.get("id"), "type": e.get("elementType")}
+            for e in client.get(f"/api/documents/d/{did}/{wvm}/{wvmid}/elements") or []]
+
+
+def documents(client, limit=20):
+    """The most recently modified documents the keys can read -> [dict(name, id, owner, modified)]"""
+    r = client.get("/api/documents", {"limit": str(int(limit)), "sortColumn": "modifiedAt", "sortOrder": "desc"}) or {}
+    return [{"name": d.get("name"), "id": d.get("id"), "owner": (d.get("owner") or {}).get("name"), "modified": d.get("modifiedAt")}
+            for d in r.get("items", [])]
+
 
 def status(client, link, recorded=None):
     """Has the document changed? -> dict(microversion, recorded, changed, versions)"""

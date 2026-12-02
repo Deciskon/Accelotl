@@ -106,10 +106,10 @@ const errors = [], logs = [];
     $("code").value = text; $("code").dispatchEvent(new w.Event("input"));
     await until(() => !$("diags").textContent.includes("unknown shape"), 20000);
     step("reverting the edit clears the error and the dirty state", $("saveBtn").hidden);
-    // CAD tab renders
-    w.document.querySelector('.tabs button[data-tab="cad"]').click();
+    // the Projects tab shows the CAD files
+    w.document.querySelector('.tabs button[data-tab="projects"]').click();
     await sleep(50);
-    step("CAD tab table", $("impTable").querySelectorAll("tr").length === 2, $("impTable").querySelectorAll("tr")[1].textContent.replace(/\s+/g, " ").slice(0, 160));
+    step("Projects tab: the CAD files table", $("impTable").querySelectorAll("tr").length === 2, $("impTable").querySelectorAll("tr")[1].textContent.replace(/\s+/g, " ").slice(0, 160));
     // step limit from the part's menu: a pending stepmax= edit, kept in the code, shown in the part's info
     w.document.querySelector('.tabs button[data-tab="sim"]').click();
     await sleep(50);
@@ -129,7 +129,7 @@ const errors = [], logs = [];
     await sleep(300);
     const pl = Dd.S.scene.placements.find(p => p.id === "plate");
     // the read-only Onshape link: buttons on an import with an Onshape cad= link; without keys it says so
-    w.document.querySelector('.tabs button[data-tab="cad"]').click();
+    w.document.querySelector('.tabs button[data-tab="projects"]').click();
     await sleep(50);
     const osBtn = $("impTable").querySelector('button[data-act="os-status"]');
     step("Onshape buttons on an import with an Onshape link", !!osBtn && !!$("impTable").querySelector('button[data-act="os-materials"]') && !!$("impTable").querySelector('button[data-act="os-volumes"]'));

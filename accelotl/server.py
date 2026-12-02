@@ -9,33 +9,80 @@ import hashlib
 import json
 import os
 import secrets
-import shlex
-import subprocess
 import threading
 import time
 import traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-from . import cad, compiler, edits, exports, materials, package, runner
+from . import cad, compiler, edits, exports, materials, package, projects, runner
 
 UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui")
 
 
 class App:
-    def __init__(self, acc_path, params=None):
+    def __init__(self, acc_path, params=None, registry=None):
+        self.lock = threading.RLock()
+        self.token = secrets.token_hex(16)
+        self.registry = registry or projects.Registry()
+        self.proc = None
+        self.prober = None
+        self.other_caches = {}           # CAD caches of projects exported without opening them (dir -> CadCache)
+        self.export_lock = threading.Lock()
+        self._open(acc_path, params)
+
+    def _open(self, acc_path, params=None):
+        """everything that belongs to one project (the GUI shows one at a time)"""
+        from .fields import Prober
+        if self.prober:
+            self.prober.close()
         self.path = os.path.abspath(acc_path)
         self.dir = os.path.dirname(self.path)
         self.params = dict(params or {})
         self.cache = compiler.CadCache(os.path.join(self.dir, ".accelotl", "cache"))
-        self.lock = threading.RLock()
-        self.token = secrets.token_hex(16)
         self.models = {}           # text hash -> (model, scene) (small LRU)
         self.last_saved_model = None
         self.job = {"state": "idle"}   # the one Geant4 job (run / check / build) at a time
-        from .fields import Prober
         self.prober = Prober()
-        self.proc = None
+        try:
+            self.registry.opened(self.path)
+        except OSError:
+            pass                   # the list is a convenience: never stop the GUI for it
+
+    def compile_other(self, acc_path):
+        """a project that is not open (export from the Projects tab): its saved file, with its own CAD cache"""
+        acc_path = os.path.abspath(acc_path)
+        if not acc_path.endswith(".acc") or not os.path.isfile(acc_path):
+            raise projects.ProjectError(f"{acc_path} is not an .acc file")
+        d = os.path.dirname(acc_path)
+        cache = self.other_caches.pop(d, None) or compiler.CadCache(os.path.join(d, ".accelotl", "cache"))
+        self.other_caches[d] = cache                    # most recent last; keep a few
+        while len(self.other_caches) > 4:
+            self.other_caches.pop(next(iter(self.other_caches)))
+        with open(acc_path, encoding="utf-8") as f:
+            text = f.read()
+        return compiler.compile_text(text, acc_path, None, cache)
+
+    def known_project(self, acc_path):
+        """downloads come only from the exports/ of projects in the list"""
+        acc_path = os.path.abspath(acc_path)
+        if acc_path == self.path:
+            return True
+        d = self.registry.load()
+        return acc_path in d["projects"] or any(acc_path.startswith(f.rstrip(os.sep) + os.sep) for f in d["folders"])
+
+    def switch(self, acc_path):
+        """open another project (the page reloads afterwards); refused while Geant4 runs for this one"""
+        acc_path = os.path.abspath(acc_path)
+        if not os.path.isfile(acc_path) or not acc_path.endswith(".acc"):
+            raise projects.ProjectError(f"{acc_path} is not an .acc file")
+        with self.lock:
+            if self.job.get("state") == "running":
+                raise Conflict("a Geant4 job is running for this project: stop it or wait before opening another")
+            self._open(acc_path)
+            m, sc = self.compile(self.read()[0])
+            self.last_saved_model = m
+            return sc
 
     # ---- compile
     def compile(self, text):
@@ -87,8 +134,6 @@ class App:
                     cfg = json.load(f)
             except (OSError, ValueError):
                 pass
-        if os.environ.get("ACCELOTL_CAD_COMMAND"):
-            cfg["cad_command"] = os.environ["ACCELOTL_CAD_COMMAND"]
         return cfg
 
 
@@ -154,7 +199,7 @@ def start_job(app, kind, req):
     return job
 
 
-UPLOAD_TYPES = {".step": "step", ".stp": "step", ".stl": "stl", ".gdml": "gdml"}
+UPLOAD_TYPES = compiler.IMPORT_FORMATS            # every importable file: CAD (B-rep and mesh formats) and GDML
 
 
 def upload(app, name, stream, size):
@@ -163,7 +208,7 @@ def upload(app, name, stream, size):
     base = os.path.basename(name.replace("\\", "/"))
     stem, ext = os.path.splitext(base)
     if ext.lower() not in UPLOAD_TYPES:
-        raise ValueError(f"{base}: only STEP (.step, .stp), STL and GDML files can be imported")
+        raise ValueError(f"{base}: only CAD files (STEP, IGES, BREP, STL, 3MF, OBJ, PLY) and GDML can be imported")
     if size <= 0 or size > 4 << 30:
         raise ValueError(f"{base}: empty or larger than 4 GB")
     stem = re.sub(r"[^\w.\- ]+", "_", stem).strip() or "part"
@@ -260,6 +305,89 @@ def cad_report(old_model, new_model, import_id):
     return rows
 
 
+def project_action(app, req):
+    """POST /api/projects {action, ...}: the Projects tab. Files are only written by new, duplicate and rename."""
+    a, R = req.get("action"), app.registry
+    path = req.get("path")
+    if a == "details":
+        return projects.details(path)
+    if a == "open":
+        app.switch(path)
+        return {"ok": True, "path": app.path}
+    if a in ("pin", "archive", "trash"):
+        R.set_flag(path, {"pin": "pinned", "archive": "archived", "trash": "trashed"}[a], bool(req.get("value", True)))
+        return {"ok": True}
+    if a == "forget":
+        if os.path.abspath(path) == app.path:
+            raise projects.ProjectError("the open project stays in the list")
+        R.forget(path)
+        return {"ok": True}
+    if a == "new":
+        p = projects.new_project(req["folder"], req["name"])
+        R.opened(p)
+        return {"ok": True, "path": p}
+    if a == "duplicate":
+        p = projects.duplicate(path)
+        R.opened(p)
+        return {"ok": True, "path": p}
+    if a == "rename":
+        old = os.path.abspath(path)
+        with app.lock:
+            if old == app.path and app.job.get("state") == "running":
+                raise Conflict("a Geant4 job is running for this project")
+            new = projects.rename(old, req["name"])
+            R.moved(old, new)
+            if old == app.path:
+                app.path, app.models = new, {}      # the scene carries the file name
+        return {"ok": True, "path": new}
+    if a == "add-folder":
+        return {"ok": True, "folder": R.add_folder(req["folder"])}
+    if a == "remove-folder":
+        R.remove_folder(req["folder"])
+        return {"ok": True}
+    if a == "browse":
+        exts = tuple(e.lower() for e in (req.get("exts") or [".acc"]) if isinstance(e, str) and e.startswith("."))
+        return projects.browse(req.get("dir") or os.path.dirname(app.path), exts or (".acc",))
+    if a == "import":           # a file on disk (not uploaded): copied into the new project; a .g4bl finds its .tess files
+        q = {k: req.get(k) for k in ("folder", "name", "material", "units", "tol")}
+        return import_project(app, q, None, 0, source=req.get("source"))
+    raise ValueError("action: details, open, pin, archive, trash, forget, new, duplicate, rename, add-folder, remove-folder or browse")
+
+
+def import_project(app, q, stream, size, source=None):
+    """a STEP/STL/GDML/G4beamline file -> a new project; compiled once (warms its cache) for the accuracy report"""
+    tol = float(q["tol"]) if q.get("tol") else None
+    p, cad_path, conv = projects.import_project(q.get("folder", ""), q.get("name", ""), q.get("file") or "", stream, size,
+                                                q.get("material"), q.get("units"), tol, source=source)
+    cache = compiler.CadCache(os.path.join(os.path.dirname(p), ".accelotl", "cache"))
+    with open(p, encoding="utf-8") as f:
+        text = f.read()
+    m = compiler.compile_text(text, p, None, cache)
+    imp = m.imports[0] if m.imports else None
+    if conv is None and imp and imp.get("world"):   # GDML: the world of the source application
+        w = imp["world"]
+        mat = w["material"] if materials.is_known(w["material"], {}) else None
+        if mat or w.get("size"):
+            projects.set_world(p, mat, w.get("size"))
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+            m = compiler.compile_text(text, p, None, cache)
+            imp = m.imports[0] if m.imports else None
+    app.registry.opened(p)
+    sc = compiler.scene(m, os.path.basename(p), p)
+    keep = ("id", "file", "format", "parts", "exact", "ntri", "worst_deviation", "tol", "tol_misses", "not_watertight",
+            "max_dvol_pct", "max_brep_tolerance", "size", "read_seconds")
+    out = {"path": p, "cad": cad_path, "text": text, "format": projects.IMPORT_FORMATS.get(os.path.splitext(cad_path)[1].lower())}
+    if conv is not None:            # G4beamline: what the conversion made, and what it could not convert
+        out["conversion"] = {"parts": conv["parts"], "statements": conv["native"], "gdml": conv["gdml"] and os.path.basename(conv["gdml"]),
+                             "skipped": conv["skipped"], "commented": conv["commented"], "notes": conv["notes"]}
+        out["placements"] = len(m.placements)
+    out.update({"import": {k: v for k, v in (next(iter(sc["imports"]), None) or {}).items() if k in keep},
+                "errors": [d.message for d in m.diagnostics if d.severity == "error"][:8],
+                "warnings": [d.message for d in m.diagnostics if d.severity == "warning"][:8]})
+    return out
+
+
 def make_handler(app):
     class H(BaseHTTPRequestHandler):
         server_version = "accelotl"
@@ -306,7 +434,7 @@ def make_handler(app):
                     m, sc = app.compile(text)
                     app.last_saved_model = m
                     return self._send(200, {"path": app.path, "text": text, "mtime": mtime, "scene": _scene_for(sc, []),
-                                            "config": {"cad_command": app.config().get("cad_command"), "accrun": bool(runner.accrun_path()),
+                                            "config": {"accrun": bool(runner.accrun_path()),
                                                        "onshape_keys": bool(__import__("accelotl.onshape", fromlist=["x"]).credentials(app.config()))},
                                             "job": job_status(app)})
                 if u.path == "/api/job":
@@ -325,11 +453,17 @@ def make_handler(app):
                             changed = True
                         imps.append({"id": imp["id"], "file": imp["file"], "changed": changed})
                     return self._send(200, {"mtime": mtime, "imports": imps})
+                if u.path == "/api/projects":
+                    return self._send(200, app.registry.listing(active=app.path))
                 if u.path == "/api/materials":
                     return self._send(200, {"nist": list(materials.nist().values())})
                 if u.path == "/api/download":
-                    name = os.path.basename(parse_qs(u.query).get("f", [""])[0])
-                    p = os.path.join(app.dir, "exports", name)
+                    q = parse_qs(u.query)
+                    name = os.path.basename(q.get("f", [""])[0])
+                    proj = q.get("p", [""])[0]
+                    if proj and not (proj.endswith(".acc") and app.known_project(proj)):
+                        return self._err(404, "not found")
+                    p = os.path.join(os.path.dirname(os.path.abspath(proj)) if proj else app.dir, "exports", name)
                     if not name or not os.path.isfile(p):
                         return self._err(404, "not found")
                     with open(p, "rb") as f:
@@ -353,9 +487,14 @@ def make_handler(app):
                 if urlparse(self.path).path == "/api/upload":      # a dropped CAD file: raw bytes, not JSON
                     return self._send(200, upload(app, parse_qs(urlparse(self.path).query).get("name", [""])[0],
                                                   self.rfile, int(self.headers.get("Content-Length", "0"))))
+                if urlparse(self.path).path == "/api/projects/import":   # a CAD file as a new project: raw bytes
+                    q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                    return self._send(200, import_project(app, q, self.rfile, int(self.headers.get("Content-Length", "0"))))
                 n = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(n) or b"{}")
                 u = urlparse(self.path).path
+                if u == "/api/projects":
+                    return self._send(200, project_action(app, req))
                 if u == "/api/compile":
                     m, sc = app.compile(req["text"])
                     return self._send(200, {"scene": _scene_for(sc, req.get("have"))})
@@ -478,23 +617,17 @@ def make_handler(app):
                         return self._err(400, "what: status, materials or volumes")
                     except onshape.OnshapeError as e:
                         return self._err(400, str(e))
-                if u == "/api/export":
-                    text = req.get("text") or app.read()[0]
-                    m, sc = app.compile(text)
-                    out = exports.export(m, app.dir, os.path.splitext(os.path.basename(app.path))[0], req["format"])
-                    return self._send(200, out)
-                if u == "/api/open-cad":
-                    cmd = app.config().get("cad_command")
-                    if not cmd:
-                        return self._err(400, "no CAD tool configured: set ACCELOTL_CAD_COMMAND (e.g. 'freecad {file}') "
-                                              "or cad_command in ~/.config/accelotl/config.json")
-                    m = app.last_saved_model
-                    imp = next((i for i in (m.imports if m else []) if i["id"] == req["import"]), None)
-                    if imp is None:
-                        return self._err(404, "import not found")
-                    args = [a.replace("{file}", imp["abs"]) for a in shlex.split(cmd)]
-                    subprocess.Popen(args, cwd=app.dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    return self._send(200, {"ok": True, "command": " ".join(shlex.quote(a) for a in args)})
+                if u == "/api/export":        # {format, text} (the open project) or {format, path} (any project); root: ROOT-compatible GDML
+                    path = os.path.abspath(req["path"]) if req.get("path") else app.path
+                    root = bool(req.get("root"))
+                    if path == app.path:
+                        m, sc = app.compile(req.get("text") or app.read()[0])
+                        out = exports.export(m, app.dir, os.path.splitext(os.path.basename(app.path))[0], req["format"], root=root)
+                    else:
+                        with app.export_lock:
+                            m = app.compile_other(path)
+                            out = exports.export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], req["format"], root=root)
+                    return self._send(200, dict(out, project=path))
                 return self._err(404, "not found")
             except Conflict as e:
                 return self._err(409, str(e))

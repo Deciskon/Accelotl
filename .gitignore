@@ -1,7 +1,9 @@
-# caches and outputs written next to .acc files
+# caches and outputs written next to .acc files (exports also hold the NAME_tess/ folders of .g4bl exports),
+# and CAD files dropped onto the GUI (saved into imports/ next to the .acc file)
 .accelotl/
 exports/
 results/
+imports/
 demo/
 *.tmp
 __pycache__/
@@ -18,8 +20,17 @@ tests/ui/package-lock.json
 acc.local
 .venv
 
-# CAD and GDML files dropped into the top folder
+# CAD, GDML and G4beamline files dropped into the top folder
 /*.step
 /*.stp
+/*.igs
+/*.iges
+/*.brep
+/*.brp
 /*.stl
+/*.3mf
+/*.obj
+/*.ply
 /*.gdml
+/*.g4bl
+/*.tess

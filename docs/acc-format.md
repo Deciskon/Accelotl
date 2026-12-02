@@ -26,7 +26,7 @@ One statement per line: `command [positional ...] [key=value ...]`.
 | `material NAME density=g/cm3 fractions=G4_Al:0.95,Si:0.05` | a material by mass fractions (NIST materials or elements; must sum to 1) |
 | `part NAME SHAPE ... material= [position=] [rotation=] [color=] [enabled=0] [sensitive=edep\|virtual] [stepmax=mm]` | a primitive solid placed in the world; `sensitive=edep` records energy deposits (`DetectorOutput`), `sensitive=virtual` every crossing (`VirtualOutput`, as for a `virtualdetector`) |
 | `virtualdetector NAME SHAPE ...` | a virtual detector (material defaults to the world's); every crossing goes to `VirtualOutput` |
-| `import FILE [name=] [tol=0.01] [angtol=20] [mode=auto\|exact\|mesh] [material=] [color=] [position=] [rotation=] [units=mm] [sha=] [cad=URL] [stepmax=mm]` | a STEP (`.step`/`.stp`) or STL file, or the geometry of a Geant4 application as GDML (`.gdml`, see "GDML import") |
+| `import FILE [name=] [tol=0.01] [angtol=20] [mode=auto\|exact\|mesh] [material=] [color=] [position=] [rotation=] [units=mm] [sha=] [cad=URL] [stepmax=mm]` | a CAD file (exact: STEP `.step`/`.stp`, IGES `.igs`/`.iges`, BREP `.brep`; triangles: STL, 3MF, OBJ, PLY), or the geometry of a Geant4 application as GDML (`.gdml`, see "GDML import") |
 | `override PATTERN key=value ...` | settings for imported parts: `material color mode tol angtol offset rotate enabled sensitive stepmax` |
 | `fieldmap NAME file= [scale=] [position=] [rotation=] [interpolation=spline\|centripetal\|linear] [time=] [t0=] [trigger=]` | a B or E field map (see "Fields"); a folder is a map in z slices |
 | `field NAME uniform B=bx,by,bz E=ex,ey,ez [size=x,y,z] [position=] [rotation=] [scale=] [time=] [t0=] [trigger=]` | a uniform field (B in tesla, E in kV/mm), everywhere or inside a box |
@@ -92,17 +92,18 @@ import cad/assembly.step name=asm tol=0.01 mode=auto material=G4_Al sha=01234567
 - **`tol` (mm)** is the tessellation tolerance, and is **measured**, not trusted. Points on every triangle of every curved face are projected onto the exact CAD surface. The largest distance is reported per part, and the mesh is refined until it is within `tol`. If OCCT can't get there (seen on tori), the part is flagged.
 - **The CAD file's own accuracy** (the largest edge/vertex tolerance in its B-rep) is reported too. STEP exports can carry 0.01 mm or more, and meshing more finely than that doesn't make the geometry more accurate.
 - **`offset=dx,dy,dz` and `rotate=X()...`** move a part **relative to its CAD placement**: the rotation is about the part's centre, then the translation is applied, both in the import frame. Such parts are marked "moved from CAD" everywhere. Moving a part back removes the override again.
-- **`sha=`** pins the file. If the file changes (for example after a re-export from CAD), the compile fails until the change has been reviewed (CAD tab → Compare → Use the new version → review the new `sha=`).
-- **`units=`** is for STL files only (STL carries no unit). STEP units are converted to mm automatically.
-- **`cad=URL`** links the import to its CAD source. *Open in CAD* opens a web link (Onshape) in the browser, or a local file with the configured CAD command. **`cadv=`** records which Onshape state the STEP was exported from (set by the CAD tab, see below).
+- **`sha=`** locks the file to one version (*Lock version* in the Projects tab). If the file changes (for example after a re-export from CAD), the compile fails until the change has been reviewed (Projects tab → Compare → Use the new version → review the new `sha=`).
+- **File formats.** STEP, IGES and BREP give exact shapes (B-reps, through OpenCASCADE): every solid is a part, meshed or recognised as described above. STEP and IGES keep part names, colours and the assembly tree (`NAME/<instance path>`); BREP has no names (`NAME/solid1`, `solid2`, …). IGES files often hold surfaces rather than solids: surfaces that belong to no solid are sewn into closed solids (gaps up to 0.001 mm), which the import reports. STL, 3MF, OBJ and PLY give triangles, used as they are: a 3MF file gives one part per build item (named after its object, placed with its transform; an object used twice shares its triangles), an OBJ file one part per object (`o`) or else group (`g`), STL and PLY one part (`NAME`). Polygons are split into triangles.
+- **`units=`** is for STL, OBJ and PLY files (they carry no unit). STEP, IGES and 3MF units are converted to mm automatically; BREP is millimetres.
+- **`cad=URL`** links the import to its CAD source (an Onshape document: see below). **`cadv=`** records which Onshape state the STEP was exported from (set in the Projects tab, see below).
 - **Revisions are cheap:** meshes are cached per solid, keyed by the solid's own exact geometry, so a revised CAD file re-meshes only the parts that changed (a part that only moved keeps its mesh).
 
 ### Onshape (read-only)
 
 An import with `cad=https://cad.onshape.com/documents/<document>/w/<workspace>/e/<element>` can be checked against the
-Onshape document, in the CAD tab or with `./acc onshape status|materials|volumes FILE.acc [--import NAME]`:
+Onshape document, in the Projects tab or with `./acc onshape status|materials|volumes FILE.acc [--import NAME]`:
 
-- **changed?** — has the document changed since the state recorded in `cadv=` (the STEP was exported from)? The CAD
+- **changed?** — has the document changed since the state recorded in `cadv=` (the STEP was exported from)? The Projects
   tab records `cadv=` for you, as a reviewed edit, right after you export a new STEP.
 - **materials** — Onshape's material of every part, proposed as Geant4 materials: a NIST material when its density is
   within 2 % of Onshape's, else that composition at Onshape's density (`material X density= fractions=G4_Y:1`), or a
@@ -131,10 +132,48 @@ import my_app_geometry.gdml name=app
 - **Parts:** every placed volume below the file's world volume becomes a part `NAME/<physvol path>`, e.g. `app/Detector_PV/Layer_PV:3`; a name used more than once in the same mother gets `:2`, `:3`, …. Volumes stay inside their mother volumes, as in Geant4 (so daughters are not overlaps).
 - **Exactly the source geometry:** the runner builds each solid with Geant4's own class and parameters, without meshing: box, tube, cut tube, cone, polycone, generic polycone, polyhedra, sphere, orb, torus, trd, trap, para, elliptical tube, ellipsoid, extruded solid, tessellated solid, union, subtraction, intersection and multi-union. Anything else (e.g. reflections, replicas, assemblies, twisted solids) is an error naming it.
 - **In the GUI** each solid is also built as an exact B-rep, used for the section view, exact measurements and the STEP export (so a Geant4 geometry can be opened in CAD). Its display mesh is measured against the B-rep like a CAD import (`tol`, `angtol`); tessellated solids are shown and measured as their facets.
-- **Materials** come from the file: Geant4's NIST materials (`G4_…`) by name; the others are defined from their composition, with the elements as Geant4's natural isotope mixtures (by Z), and with the file's density, state, temperature, pressure and mean excitation energy. A name that collides with a material of the `.acc` file gets the import's name as a prefix.
+- **Materials** come from the file: Geant4's NIST materials (`G4_…`) by name, also when the file only refers to them without defining them (Geant4's reader then builds them from its NIST database; an undefined element is likewise the NIST element of that symbol); the others are defined from their composition, with the elements as Geant4's natural isotope mixtures (by Z), and with the file's density, state, temperature, pressure and mean excitation energy. A name that collides with a material of the `.acc` file gets the import's name as a prefix.
 - **Not used:** the file's world volume (the `.acc` file's `world` applies; the import reports the file's world size and material), optical properties and surfaces.
 - **Overrides** work as for CAD imports (`material color tol angtol offset rotate enabled sensitive`). Moving or disabling a mother moves or disables its daughters with it.
 - **Units and rotations** follow Geant4's GDML reader: lengths default to mm and angles to rad; a placement's rotation angles (x, y, z) give R = Rz·Ry·Rx, and the volume is placed with R⁻¹; a boolean's second solid with R itself.
+
+## GDML export
+
+`./acc export FILE.acc --format gdml` (or *Export → GDML* in the Projects tab) writes the geometry as the runner gives it to Geant4, for other Geant4 applications:
+
+- the same enabled parts, each its own logical volume; parts of a GDML import stay inside their mothers;
+- the same solids with exact numbers (Python's shortest round-trip float format): Geant4's own solids for GDML imports, box/tube/sphere/polycone (a `cons` is a two-plane polycone, as simulated) for statement and recognised CAD primitives, and the **simulation meshes** as tessellated solids for meshed parts;
+- materials: every one IN FULL, so the file needs no database and ROOT's `TGeoManager::Import` reads them too. Geant4's NIST materials are written as Geant4 11.4.2 builds them: elements with their isotopes, mass fractions, density, state, temperature, pressure and mean excitation energy, under their `G4_…` names, by which Geant4 also finds their density-effect data. The table is `accelotl/data/nist_compositions.json`, written by `accrun --nist-dump FILE.json`. The `.acc` file's own materials are written from their composition, with the same elements;
+- placements in Geant4's GDML convention (rotation angles of R⁻¹ for a physvol); a rotation is written with short angles (`30`, not `29.999999999999996`) only when they give the same matrix to the last bits;
+- sensitive parts as `<auxiliary auxtype="SensDet">` (the convention of Geant4's writer) and own step limits as `<auxiliary auxtype="StepLimit" auxunit="mm">`. Geant4 applies neither by itself.
+
+**ROOT-compatible** (`--root`, or the tickbox next to *Export → GDML*): ROOT's GDML reader (`TGeoManager::Import`, checked with ROOT 6.40) does not know two Geant4 solids, `multiUnion` and `genericPolycone`. This variant writes them as the same shapes made of solids ROOT reads: a multi-union as a chain of unions, a generic polycone as one polycone or a union of polycones (cut into slabs at its corners; area and revolved volume checked to 1e-12); a generic polyhedra would be written as facets of its exact (planar) faces. Geant4 reads the file too and builds the same shapes with these classes. A 1300-volume model with 29 multi-unions and 138 generic polycones: ROOT reads all volumes with every material, places them where Accelotl does (4.5e-10 mm, rotations 6e-16), and Accelotl reads the file back with the same volume (2e-11) and centre of mass (1.2e-10 mm) for every part.
+
+Not in GDML: fields, beam, triggers and the physics list. Checked by reading the file back with the GDML import (every solid type, nesting, materials; a model with 1300 volumes came back identical, transforms to 2e-13 mm). Meshed models make large files (1.9 million facets: 560 MB), which GDML readers need several GB of memory to parse.
+
+## G4beamline
+
+`./acc convert FILE.g4bl` (or *Import* in the Projects tab) turns a G4beamline input into an Accelotl project; `./acc export FILE.acc --format g4bl` (or *Export → .g4bl*) writes one.
+
+**Reading** follows G4beamline 3: `param` (with `-unset`; `name=value` arguments of `acc convert` act as command-line parameters), `$name`/`$(name)`/`${name}`, expressions, `if`/`elseif`/`else`/`endif` and the one-line `if COND "cmd" "cmd"`, `do VAR FIRST LAST [STEP]`/`enddo`, `include`, `group`/`endgroup`, `start`/`corner` (centerline coordinates are converted to global ones), and `place` with `x y z rotation rename (#: copy number) copies front parent coordinates` and per-place element arguments.
+
+| G4beamline | Accelotl |
+|---|---|
+| `box`, `tubs`, `sphere`, `polycone` placed in the world | `part` (numbers and the rotation string as written; enclosing groups and the centerline frame are appended to the string, which composes exactly) |
+| `virtualdetector` (`radius`/`innerRadius` or `width`/`height`, `length`) | `virtualdetector` (a disk or box; material: the enclosing volume's) |
+| `detector solid=…` | that solid with `sensitive=edep` |
+| `boolean`, `extrusion`, `tessellatedsolid` (`file=`: ASCII STL, `v`/`f` lines or `vertexes`/`facets` sections; or `vertexes=`/`facets=`), `torus`; anything placed inside another volume (`parent=`, a `group` with its own `material` and size) | Geant4 solids in `NAME_geometry.gdml`, imported by the `.acc` file (`import … name=g4bl`), nested as in G4beamline; colours, step limits and detectors become `override` lines |
+| `material NAME density= El=fraction …` or `Z=` | `material NAME density= fractions=…` |
+| material names | NIST names, with or without `G4_` (`Al` → `G4_Al`); G4beamline's own: `Vacuum` → `G4_Galactic`, `Air` → `G4_AIR`, `Scintillator` → `G4_PLASTIC_SC_VINYLTOLUENE`, `Stainless304/316` → `G4_STAINLESS-STEEL` (each guess is reported) |
+| `beam ascii file= beamX/Y/Z rotation firstEvent lastEvent` | `beam file= position= rotation= first= last=` |
+| `beam gaussian …` | the particle gun at the mean values (spreads are reported, not converted) |
+| `physics`, `nEvents`, `maxStep` | `physics`, `run events=`, `stepmax=` |
+
+Not converted, listed in the report and kept as comments: fields and field elements (`fieldmap` uses G4beamline's map format; `genericbend`, `solenoid`, …), `kill=1` (simulated as ordinary matter), `trackcuts` and filters, output commands.
+
+**Conventions:** `rotation=X90,Y30` turns an element about the fixed axes in order, R = R_Y(30)·R_X(90), as `.acc` rotation strings; a boolean's `rotation` is the frame rotation of its second element, which is turned by Rᵀ. Both were verified on the 187 placements of a G4beamline 3.08 model. **Assumptions** that could not be checked against G4beamline itself (it was not available): a `place` without `z=` follows the previous element (each one is reported); a `virtualdetector` without `length=` is 1 mm thick; `boolean` takes its two element names after its own; `material` components are mass fractions.
+
+**Writing** gives every enabled part one element and one `place` (with `coordinates=global`; daughters of GDML imports with `parent=`), the materials (atom counts as mass fractions with standard atomic weights), the beam, `physics` and `randomseed`. Geant4 solids without a G4beamline element are written exactly where possible: a cut tube as a tube intersected with two boxes on its cut planes, a generic polycone as one polycone or a union of polycones (cut into slabs at its corners; area and revolved volume checked to 1e-12), a cone as a two-plane polycone, a multi-union as unions, planar solids (trap, trd, para, polyhedra) as tessellated solids (exact). Others (ellipsoid, elliptical tube) are tessellated within 0.01 mm, with the measured deviation in the notes. Tessellated solids go to `NAME_tess/*.tess`. Fields, triggers and spin settings are listed as comments. Written and read back, a 1300-volume model gives every part the same volume and centre of mass. The output was not run in G4beamline.
 
 ## Fields
 

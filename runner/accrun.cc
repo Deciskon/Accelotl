@@ -6,6 +6,9 @@
 //                      [--dump FILE.json] [--gdml FILE.gdml] [--no-run]
 //   accrun PACKAGE_DIR --probe      field probe without Geant4: stdin lines "x y z t" (mm, ns) ->
 //                                   stdout "Bx By Bz Ex Ey Ez" (tesla, kV/mm); "#" lines are echoed
+//   accrun --nist-dump FILE.json    every Geant4 NIST material as Geant4 builds it (elements with their
+//                                   isotopes, mass fractions, density, state, T, P, mean excitation energy):
+//                                   the source of accelotl/data/nist_compositions.json (GDML export)
 //
 // Output (in the package's output directory, or --output DIR): DetectorOutput.root (VirtualOutput,
 // DetectorOutput, TriggerOutput, DecayOutput and SeedOutput trees, docs/acc-format.md), tracks/ (trajectories
@@ -25,6 +28,11 @@
 #include "G4SpinDecayPhysics.hh"
 #include "G4SystemOfUnits.hh"
 
+#include "G4Element.hh"
+#include "G4IonisParamMat.hh"
+#include "G4Isotope.hh"
+#include "G4Material.hh"
+#include "G4NistManager.hh"
 #include "G4ParticleTable.hh"
 #include "G4PhysListFactory.hh"
 #include "G4RunManager.hh"
@@ -41,6 +49,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <random>
 #include <sstream>
 #include <string>
@@ -56,11 +65,60 @@ static void usage() {
                "         --event-offset N   start at the N-th event (gun: EventID N; beam file: its N-th particle);\n"
                "                            jobs with the same --seed and consecutive offsets make up one run\n"
                "         --event ID         re-simulate the event with this EventID alone, with all its trajectories\n"
-               "       accrun PACKAGE_DIR --probe   (stdin: x y z t [mm ns] -> stdout: Bx By Bz [T] Ex Ey Ez [kV/mm])\n";
+               "       accrun PACKAGE_DIR --probe   (stdin: x y z t [mm ns] -> stdout: Bx By Bz [T] Ex Ey Ez [kV/mm])\n"
+               "       accrun --nist-dump FILE.json (Geant4's NIST materials, as Geant4 builds them)\n";
+}
+
+// every NIST material as Geant4 builds it; elements by name (NIST elements are named by their symbol) with isotopes
+static int NistDump(const std::string& path) {
+  auto* nist = G4NistManager::Instance();
+  std::ofstream o(path);
+  if (!o) { std::cerr << "accrun: cannot write " << path << "\n"; return 1; }
+  o << std::setprecision(17);
+  auto q = [](const G4String& s) { std::string r = "\""; for (char c : s) { if (c == '"' || c == '\\') r += '\\'; r += c; } return r + "\""; };
+  std::map<std::string, const G4Element*> elements;
+  o << "{\"geant4\": " << q(G4Version) << ",\n \"materials\": [";
+  bool first = true;
+  for (const auto& name : nist->GetNistMaterialNames()) {
+    const G4Material* m = nist->FindOrBuildMaterial(name, false, false);
+    if (m == nullptr) continue;
+    const char* state = m->GetState() == kStateSolid ? "solid" : m->GetState() == kStateLiquid ? "liquid" : m->GetState() == kStateGas ? "gas" : "undefined";
+    o << (first ? "\n" : ",\n") << "  {\"name\": " << q(m->GetName()) << ", \"formula\": " << q(m->GetChemicalFormula())
+      << ", \"density\": " << m->GetDensity() / (g / cm3) << ", \"state\": \"" << state << "\""
+      << ", \"temperature\": " << m->GetTemperature() / kelvin << ", \"pressure\": " << m->GetPressure() / hep_pascal
+      << ", \"mee\": " << m->GetIonisation()->GetMeanExcitationEnergy() / eV << ", \"fractions\": [";
+    first = false;
+    const G4double* f = m->GetFractionVector();
+    for (size_t i = 0; i < m->GetNumberOfElements(); ++i) {
+      const G4Element* e = m->GetElement((G4int)i);
+      elements[e->GetName()] = e;
+      o << (i ? ", " : "") << "[" << q(e->GetName()) << ", " << f[i] << "]";
+    }
+    o << "]}";
+  }
+  o << "\n ],\n \"elements\": {";
+  first = true;
+  for (const auto& [name, e] : elements) {
+    o << (first ? "\n" : ",\n") << "  " << q(name) << ": {\"symbol\": " << q(e->GetSymbol()) << ", \"Z\": " << e->GetZ()
+      << ", \"A\": " << e->GetA() / (g / mole) << ", \"isotopes\": [";
+    first = false;
+    const G4double* ab = e->GetRelativeAbundanceVector();
+    for (size_t i = 0; i < e->GetNumberOfIsotopes(); ++i) {
+      const G4Isotope* iso = e->GetIsotope((G4int)i);
+      o << (i ? ", " : "") << "[" << q(iso->GetName()) << ", " << iso->GetZ() << ", " << iso->GetN() << ", " << iso->GetA() / (g / mole) << ", " << ab[i] << "]";
+    }
+    o << "]}";
+  }
+  o << "\n }\n}\n";
+  return 0;
 }
 
 int main(int argc, char** argv) {
   if (argc < 2) { usage(); return 2; }
+  if (std::string(argv[1]) == "--nist-dump") {
+    if (argc != 3) { usage(); return 2; }
+    return NistDump(argv[2]);
+  }
   std::string dir = argv[1], dump, gdml, outDir;
   long events = -1, threads = -1, overlapPoints = 0, tracks = -1, eventOffset = 0, replay = -1;
   bool replaying = false;

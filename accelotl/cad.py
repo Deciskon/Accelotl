@@ -1,4 +1,5 @@
-"""CAD import: STEP (through OpenCASCADE, the `OCP` bindings) and STL (pure Python).
+"""CAD import: STEP, IGES and BREP (through OpenCASCADE, the `OCP` bindings) and STL (pure Python; 3MF, OBJ and
+PLY are in meshio.py).
 
 Precision policy: a tessellation is never trusted blindly. For every solid the mesh
 is refined until the deviation OCCT reports is within the requested tolerance, and
@@ -187,8 +188,93 @@ def _trsf_to_transform(trsf):
     return Transform(R, t)
 
 
+SEW_TOL = 1e-3      # mm: IGES surfaces (and BREP faces) joined into solids within this gap; reported
+
+
 def read_step(path):
     """-> (solids, warnings). Lengths in mm whatever the file's unit."""
+    return _read_xcaf(path, "step")
+
+
+def read_iges(path):
+    """IGES, with names and colours (XCAF), lengths in mm whatever the file's unit. IGES files often carry surfaces
+    rather than solids: faces that belong to no solid are sewn into closed solids (SEW_TOL; reported)."""
+    return _read_xcaf(path, "iges")
+
+
+def _sew_solids(shape, tol=SEW_TOL):
+    """faces -> the closed solids they form (sewn within tol) -> (solids, number of open shells left over)"""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid
+    from OCP.BRepLib import BRepLib
+    from OCP.BRep import BRep_Tool
+    from OCP.ShapeFix import ShapeFix_Solid
+    from OCP.TopAbs import TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    sew = BRepBuilderAPI_Sewing(tol)
+    sew.Add(shape)
+    sew.Perform()
+    sewn = sew.SewedShape()
+    solids, open_ = [], 0
+    exp = TopExp_Explorer(sewn, TopAbs_SHELL)
+    while exp.More():
+        shell = TopoDS.Shell(exp.Current())
+        exp.Next()
+        if not BRep_Tool.IsClosed_s(shell):
+            open_ += 1
+            continue
+        sol = BRepBuilderAPI_MakeSolid(shell).Solid()
+        fix = ShapeFix_Solid(sol)
+        fix.Perform()
+        sol = TopoDS.Solid(fix.Solid())
+        BRepLib.OrientClosedSolid_s(sol)
+        solids.append(sol)
+    return solids, open_
+
+
+def read_brep(path):
+    """OpenCASCADE's own .brep (FreeCAD, CadQuery, Build123d write it): one shape, no names; each solid is a part
+    (solid1, solid2, ...). Lengths as stored (millimetres by convention)."""
+    from OCP.BRepTools import BRepTools
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Shape, TopoDS_Compound
+    from OCP.TopAbs import TopAbs_SOLID, TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    shape = TopoDS_Shape()
+    if not BRepTools.Read_s(shape, str(path), BRep_Builder()) or shape.IsNull():
+        raise ValueError(f"{path}: OpenCASCADE could not read the BREP file")
+    found, warns = [], []
+    exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp.More():
+        found.append(exp.Current())
+        exp.Next()
+    # faces outside every solid
+    loose = TopoDS_Compound()
+    b = BRep_Builder()
+    b.MakeCompound(loose)
+    nloose = 0
+    exp = TopExp_Explorer(shape, TopAbs_FACE, TopAbs_SOLID)
+    while exp.More():
+        b.Add(loose, exp.Current())
+        nloose += 1
+        exp.Next()
+    if nloose:
+        sewn, open_ = _sew_solids(loose)
+        found += sewn
+        warns.append(f"{nloose} faces outside any solid: sewn into {len(sewn)} closed solid(s) (gaps up to {SEW_TOL} mm closed)"
+                     + (f"; {open_} open shell(s) skipped (Geant4 needs closed solids)" if open_ else ""))
+    if not found:
+        raise ValueError(f"{path}: no solids in the BREP file")
+    out = []
+    for k, sol in enumerate(found):
+        out.append(CadSolid([f"solid{k + 1}"], f"solid{k + 1}", sol.Located(TopLoc_Location()),
+                            _trsf_to_transform(sol.Location().Transformation()), None, f"brep#{k}"))
+    return out, warns
+
+
+def _read_xcaf(path, kind):
+    """STEP or IGES through OCCT's XCAF document: the assembly tree with names, colours and placements"""
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TDocStd import TDocStd_Document
     from OCP.TCollection import TCollection_ExtendedString
@@ -204,13 +290,22 @@ def read_step(path):
     from OCP.TCollection import TCollection_AsciiString
 
     doc = TDocStd_Document(TCollection_ExtendedString("accelotl"))
-    reader = STEPCAFControl_Reader()
+    if kind == "iges":
+        from OCP.IGESCAFControl import IGESCAFControl_Reader
+        reader = IGESCAFControl_Reader()
+    else:
+        reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
     reader.SetColorMode(True)
-    if reader.ReadFile(str(path)) != IFSelect_RetDone:
-        raise ValueError(f"{path}: OpenCASCADE could not read the STEP file")
-    if not reader.Transfer(doc):
-        raise ValueError(f"{path}: OpenCASCADE could not transfer the STEP file")
+    with _quiet_stdout():
+        if reader.ReadFile(str(path)) != IFSelect_RetDone:
+            raise ValueError(f"{path}: OpenCASCADE could not read the {kind.upper()} file")
+        if not reader.Transfer(doc):
+            raise ValueError(f"{path}: OpenCASCADE could not transfer the {kind.upper()} file")
+    from OCP.TopoDS import TopoDS_Compound
+    from OCP.BRep import BRep_Builder
+    loose, lb, nloose = TopoDS_Compound(), BRep_Builder(), [0]
+    lb.MakeCompound(loose)
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     colors = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
     warnings, solids = [], []
@@ -265,8 +360,17 @@ def read_step(path):
             found.append(exp.Current()); exp.Next()
         leafname = name_of(label)
         if not found:
-            kind = "shells" if TopExp_Explorer(base, TopAbs_SHELL).More() else "faces" if TopExp_Explorer(base, TopAbs_FACE).More() else "nothing"
-            warnings.append(f"'{'/'.join(path) or leafname}' has no closed solid ({kind}); skipped — Geant4 needs closed solids")
+            if kind == "iges" and TopExp_Explorer(base, TopAbs_FACE).More():
+                if not T.is_identity():
+                    warnings.append(f"'{'/'.join(path) or leafname}': surfaces inside an assembly are sewn in their own frame")
+                fe = TopExp_Explorer(shape, TopAbs_FACE)
+                while fe.More():                     # surfaces: sewn together with all others at the end
+                    lb.Add(loose, fe.Current())
+                    nloose[0] += 1
+                    fe.Next()
+                return
+            what = "shells" if TopExp_Explorer(base, TopAbs_SHELL).More() else "faces" if TopExp_Explorer(base, TopAbs_FACE).More() else "nothing"
+            warnings.append(f"'{'/'.join(path) or leafname}' has no closed solid ({what}); skipped — Geant4 needs closed solids")
             return
         key = entry(label)
         for k, sol in enumerate(found):
@@ -287,6 +391,13 @@ def read_step(path):
             walk(lab, [], Transform(), None, top)
         else:
             walk(lab, [unique(top, _sanitize(name_of(lab)))], Transform(), None, None)
+    if nloose[0]:
+        sewn, open_ = _sew_solids(loose)
+        for k, sol in enumerate(sewn):
+            solids.append(CadSolid([unique(top, f"sewn{k + 1}")], f"sewn{k + 1}", sol.Located(TopLoc_Location()),
+                                   _trsf_to_transform(sol.Location().Transformation()), None, f"sewn#{k}"))
+        warnings.append(f"{nloose[0]} surfaces without a solid: sewn into {len(sewn)} closed solid(s) (gaps up to {SEW_TOL} mm closed)"
+                        + (f"; {open_} open shell(s) skipped (Geant4 needs closed solids)" if open_ else ""))
     return solids, warnings
 
 
@@ -557,6 +668,58 @@ def write_step(path, items):
     """
     from OCP.STEPCAFControl import STEPCAFControl_Writer
     from OCP.STEPControl import STEPControl_AsIs
+    from OCP.IFSelect import IFSelect_RetDone
+    doc = _xcaf_doc(items)
+    with _quiet_stdout():
+        w = STEPCAFControl_Writer()
+        if not w.Transfer(doc, STEPControl_AsIs):
+            raise ValueError("STEP transfer failed")
+        ok = w.Write(str(path)) == IFSelect_RetDone
+    if not ok:
+        raise ValueError(f"could not write {path}")
+
+
+def write_iges(path, items):
+    """the same assembly as write_step, as IGES 5.3 with solids as B-reps (MSBO entities), names and colours"""
+    from OCP.IGESCAFControl import IGESCAFControl_Writer
+    from OCP.Interface import Interface_Static
+    doc = _xcaf_doc(items, flat=True)
+    with _quiet_stdout():
+        from OCP.IGESControl import IGESControl_Controller
+        IGESControl_Controller.Init_s()           # the parameters exist only after this; the writer reads them when made
+        Interface_Static.SetIVal_s("write.iges.brep.mode", 1)
+        Interface_Static.SetCVal_s("write.iges.unit", "MM")
+        w = IGESCAFControl_Writer()
+        w.SetNameMode(True)
+        w.SetColorMode(True)
+        if not w.Transfer(doc):
+            raise ValueError("IGES transfer failed")
+        ok = w.Write(str(path))
+    if not ok:
+        raise ValueError(f"could not write {path}")
+
+
+def write_brep(path, items):
+    """every shape at its placement in one compound, OpenCASCADE's own format (no names: BREP has none)"""
+    from OCP.BRepTools import BRepTools
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.gp import gp_Trsf
+    comp, b = TopoDS_Compound(), BRep_Builder()
+    b.MakeCompound(comp)
+    for it in items:
+        T = it["transform"]
+        tr = gp_Trsf()
+        tr.SetValues(T.R[0], T.R[1], T.R[2], T.t[0], T.R[3], T.R[4], T.R[5], T.t[1], T.R[6], T.R[7], T.R[8], T.t[2])
+        b.Add(comp, it["shape"].Moved(TopLoc_Location(tr)))
+    if not BRepTools.Write_s(comp, str(path)):
+        raise ValueError(f"could not write {path}")
+
+
+def _xcaf_doc(items, flat=False):
+    """the items as an XCAF document: one assembly of named, coloured components (STEP), or, flat, every item a
+    named top-level shape at its placement (IGES has no assemblies: names and colours survive only this way)"""
     from OCP.TDocStd import TDocStd_Document
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ColorType
@@ -569,27 +732,26 @@ def write_step(path, items):
     doc = TDocStd_Document(TCollection_ExtendedString("accelotl-export"))
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     ctool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
-    asm = tool.NewShape()
-    TDataStd_Name.Set_s(asm, TCollection_ExtendedString("accelotl"))
+    asm = None if flat else tool.NewShape()
+    if asm is not None:
+        TDataStd_Name.Set_s(asm, TCollection_ExtendedString("accelotl"))
     for it in items:
         T = it["transform"]
         tr = gp_Trsf()
         tr.SetValues(T.R[0], T.R[1], T.R[2], T.t[0], T.R[3], T.R[4], T.R[5], T.t[1], T.R[6], T.R[7], T.R[8], T.t[2])
-        lab = tool.AddShape(it["shape"], False)
-        TDataStd_Name.Set_s(lab, TCollection_ExtendedString(it["name"]))
-        comp = tool.AddComponent(asm, lab, TopLoc_Location(tr))
-        TDataStd_Name.Set_s(comp, TCollection_ExtendedString(it["name"]))
+        if flat:
+            lab = tool.AddShape(it["shape"].Moved(TopLoc_Location(tr)), False)
+            TDataStd_Name.Set_s(lab, TCollection_ExtendedString(it["name"]))
+        else:
+            lab = tool.AddShape(it["shape"], False)
+            TDataStd_Name.Set_s(lab, TCollection_ExtendedString(it["name"]))
+            comp = tool.AddComponent(asm, lab, TopLoc_Location(tr))
+            TDataStd_Name.Set_s(comp, TCollection_ExtendedString(it["name"]))
         if it.get("color"):
             r, g, b = it["color"][:3]
             ctool.SetColor(lab, Quantity_Color(r, g, b, Quantity_TypeOfColor.Quantity_TOC_RGB), XCAFDoc_ColorType.XCAFDoc_ColorSurf)
     tool.UpdateAssemblies()
-    with _quiet_stdout():
-        w = STEPCAFControl_Writer()
-        if not w.Transfer(doc, STEPControl_AsIs):
-            raise ValueError("STEP transfer failed")
-        ok = w.Write(str(path)) == IFSelect_RetDone
-    if not ok:
-        raise ValueError(f"could not write {path}")
+    return doc
 
 
 class _quiet_stdout:
@@ -614,7 +776,7 @@ def primitive_shape(kind, p):
     if kind == "box":
         x, y, z = p["size"]
         return BRepPrimAPI_MakeBox(gp_Pnt(-x / 2, -y / 2, -z / 2), x, y, z).Shape()
-    ax = gp_Ax2(gp_Pnt(0, 0, -p["length"] / 2), gp_Dir(0, 0, 1))
+    ax = gp_Ax2(gp_Pnt(0, 0, -p["length"] / 2), gp_Dir(0, 0, 1)) if kind in ("tubs", "cons") else None
     if kind == "tubs":
         s = BRepPrimAPI_MakeCylinder(ax, p["rOut"], p["length"]).Shape()
         if p.get("rIn", 0) > 0:

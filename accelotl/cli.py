@@ -23,8 +23,8 @@ def main(argv=None):
     c.add_argument("file"); c.add_argument("params", nargs="*", help="name=value parameter overrides")
     c.add_argument("--scene", help="also write the GUI scene JSON here")
     c.add_argument("--parts", action="store_true", help="list every part with its representation report")
-    g = sub.add_parser("gui", help="start the GUI server for a .acc file")
-    g.add_argument("file"); g.add_argument("params", nargs="*")
+    g = sub.add_parser("gui", help="start the GUI server for a .acc file (without one: the project opened last)")
+    g.add_argument("file", nargs="?"); g.add_argument("params", nargs="*")
     g.add_argument("--port", type=int, default=8765)
     g.add_argument("--host", default="127.0.0.1", help="interface to listen on (default: this machine only)")
     g.add_argument("--no-browser", action="store_true")
@@ -54,12 +54,40 @@ def main(argv=None):
     o.add_argument("--import", dest="imp", metavar="NAME", help="the import to check (default: the first with an Onshape link)")
     e = sub.add_parser("export", help="export the geometry as it will be simulated")
     e.add_argument("file"); e.add_argument("params", nargs="*")
-    e.add_argument("--format", choices=("step", "stl"), required=True)
+    e.add_argument("--format", choices=("step", "iges", "brep", "stl", "3mf", "obj", "ply", "gdml", "g4bl"), required=True)
+    e.add_argument("--root", action="store_true", help="GDML: ROOT-compatible (Geant4 solids ROOT cannot read written as the same shapes made of others)")
+    v = sub.add_parser("convert", help="convert a G4beamline input (.g4bl) to an .acc project")
+    v.add_argument("file"); v.add_argument("--out", help="the folder to write NAME.acc into (default: next to the .g4bl file)")
+    v.add_argument("--name", help="the project name (default: the file's)")
+    v.add_argument("params", nargs="*", help="name=value: G4beamline parameters, as on its command line")
     a = ap.parse_args(argv)
 
     if a.cmd == "gui":
         from .server import serve
-        serve(a.file, a.host, a.port, _params(a.params), not a.no_browser)
+        f = a.file
+        if f is None:
+            from . import projects
+            f = projects.Registry().recent()
+            if f is None:
+                print("acc gui: no project opened yet; start with a file: acc gui path/to/model.acc (or acc example DIR)")
+                return 2
+            print(f"accelotl: opening the project opened last, {f}")
+        serve(f, a.host, a.port, _params(a.params), not a.no_browser)
+        return 0
+
+    if a.cmd == "convert":
+        from . import g4bl
+        out = a.out or os.path.dirname(os.path.abspath(a.file))
+        os.makedirs(out, exist_ok=True)
+        name = a.name or os.path.splitext(os.path.basename(a.file))[0]
+        if os.path.exists(os.path.join(out, name + ".acc")):
+            print(f"acc convert: {os.path.join(out, name + '.acc')} exists; choose --name or --out")
+            return 2
+        r = g4bl.convert(a.file, out, name, _params(a.params))
+        print(f"wrote {r['acc']}" + (f" and {r['gdml']}" if r["gdml"] else "") +
+              f": {r['parts']} parts ({r['native']} as .acc statements), {r['skipped']} skipped, {r['commented']} commands kept as comments")
+        for n in r["notes"]:
+            print("  note:", n)
         return 0
 
     if a.cmd == "example":
@@ -141,7 +169,7 @@ def main(argv=None):
                 for row in r["rows"]:
                     print(f"  {row['id']:60s} {row['material'] or '—':28s} -> {row['proposal'] or '—':24s} {row['note']}")
                 print(f"{r['summary']['found']} of {r['summary']['parts']} parts found in Onshape; {r['summary']['proposals']} material changes proposed "
-                      f"(apply them from the GUI's CAD tab, as reviewed edits)")
+                      f"(apply them from the GUI's Projects tab, as reviewed edits)")
             else:
                 r = onshape.volume_report(m, imp, client)
                 for row in r["rows"]:
@@ -155,7 +183,7 @@ def main(argv=None):
         return 0
     if a.cmd == "export":
         from .exports import export
-        out = export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], a.format)
+        out = export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], a.format, root=a.root)
         print(f"wrote {out['path']}")
         for n in out["notes"]:
             print("  note:", n)

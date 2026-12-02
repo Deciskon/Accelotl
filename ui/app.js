@@ -1,11 +1,13 @@
-// Accelotl GUI. Three tabs on one .acc file:
-//   Simulation: the 3D view (built by viewer.js from the compiled scene). Selection works like a file
+// Accelotl GUI. Three tabs:
+//   Projects:   every project (.acc file) in the user's folders, with pin, archive, trash and details; import of
+//               a STEP/STL/GDML file as a new project, exports of the open project; the open project's CAD files
+//               with their measured accuracy, change detection and version locks.
+//   GUI:        the open project's 3D view (built by viewer.js from the compiled scene). Selection works like a file
 //               explorer (list: Ctrl+click adds, Shift+click selects a range; view: Shift+click adds,
 //               Ctrl+click isolates). Moving, rotating, material, geometry mode and exclusion become
 //               PENDING changes, previewed in the view. Measurements use the exact CAD geometry (server).
 //   Code:       the .acc source; pending changes are shown as Before / After with the changed lines
 //               highlighted, and are written to the file only when kept (all, or one by one);
-//   CAD:        imported files with their measured accuracy, change detection, pinning, exports.
 (function () {
   "use strict";
   const TOKEN = window.ACCELOTL_TOKEN;
@@ -14,6 +16,13 @@
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const num = (x, d = 4) => (Math.abs(x) < 10 ** -d / 2 ? 0 : +x.toFixed(d));
   const f4 = x => num(x, 4).toFixed(4);
+  // file formats: CAD (exact B-rep or triangles), GDML, G4beamline
+  const FORMAT_EXT = { step: [".step", ".stp"], iges: [".igs", ".iges"], brep: [".brep", ".brp"], stl: [".stl"], "3mf": [".3mf"], obj: [".obj"], ply: [".ply"],
+                       gdml: [".gdml"], g4bl: [".g4bl"] };
+  const CAD_KINDS = ["step", "iges", "brep", "stl", "3mf", "obj", "ply"];
+  const MESH_FILE = new Set(["stl", "3mf", "obj", "ply"]);          // triangles as they are (no exact geometry)
+  const UNITLESS = new Set(["stl", "obj", "ply"]);                   // files without a unit: units= is asked
+  const formatOf = name => { const e = (name.match(/\.[^.]+$/) || [""])[0].toLowerCase(); return Object.keys(FORMAT_EXT).find(k => FORMAT_EXT[k].includes(e)) || null; };
 
   async function api(path, body) {
     const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Accelotl-Token": TOKEN }, body: JSON.stringify(body) };
@@ -42,11 +51,11 @@
   // ============================================================ tabs
   function setTab(name) {
     for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", b.dataset.tab === name);
-    for (const t of ["sim", "code", "cad"]) $("tab-" + t).hidden = t !== name;
+    for (const t of ["sim", "code", "projects"]) $("tab-" + t).hidden = t !== name;
     S.tab = name;
     if (name === "sim") V.resize();
     if (name === "code") renderCode();
-    if (name === "cad") renderCad();
+    if (name === "projects") { renderCad(); loadProjects(); }
   }
   for (const b of document.querySelectorAll(".tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
 
@@ -115,7 +124,7 @@
     if (J.data && J.data.length) renderTracks();
     buildFields();
     renderPanelStatic(); renderList(); showSelected(); renderStatus(); updatePendingUI(); updateIso();
-    if (S.tab === "cad") renderCad();
+    if (S.tab === "projects") renderCad();
     if (S.tab === "code") renderCode();
   }
   function rebuild() {
@@ -1037,7 +1046,8 @@
 
   // ---- CAD files dropped onto the view: uploaded into imports/ (never over a file), then a new import or a new version
   async function dropFile(file) {
-    if (!/\.(step|stp|stl|gdml)$/i.test(file.name)) { toast(`${file.name}: drop STEP, STL or GDML files`, true); return; }
+    const ff = formatOf(file.name);
+    if (!ff || ff === "g4bl") { toast(`${file.name}: drop CAD files (STEP, IGES, BREP, STL, 3MF, OBJ, PLY) or GDML; a G4beamline file becomes a project in the Projects tab`, true); return; }
     toast(`uploading ${file.name}…`);
     let r;
     try {
@@ -1049,7 +1059,7 @@
     $("dropTitle").textContent = file.name; $("dropText").textContent = `saved as ${r.path} next to the .acc file (${(r.size / 1e6).toFixed(2)} MB, ${r.format.toUpperCase()})`;
     $("dropAs").innerHTML = `<option value="">a new import</option>` + r.same_format_imports.map(id => `<option value="${esc(id)}">a new version of the import ${esc(id)}</option>`).join("");
     $("dropName").value = r.name; $("dropMat").textContent = "choose…"; $("dropUnits").value = "mm";
-    $("dropMatRow").hidden = r.format === "gdml"; $("dropUnitsRow").hidden = r.format !== "stl";
+    $("dropMatRow").hidden = r.format === "gdml"; $("dropUnitsRow").hidden = !UNITLESS.has(r.format);
     $("dropNew").hidden = false; $("dropReport").innerHTML = ""; $("dropModal").hidden = false;
   }
   $("dropAs").addEventListener("change", async () => {
@@ -1080,7 +1090,7 @@
       if (!/^[A-Za-z_][\w.-]*$/.test(name)) { toast("name: letters, digits, _ . - (starting with a letter)", true); return; }
       if (f.format !== "gdml" && !d.material) { toast("choose the material of the imported parts (no part without a material)", true); return; }
       const q = /[\s"#]/.test(f.path) ? `"${f.path}"` : f.path;
-      op = { op: "add_import", name, line: `import ${q} name=${name}` + (d.material ? ` material=${d.material}` : "") + (f.format === "stl" && $("dropUnits").value !== "mm" ? ` units=${$("dropUnits").value}` : ""),
+      op = { op: "add_import", name, line: `import ${q} name=${name}` + (d.material ? ` material=${d.material}` : "") + (UNITLESS.has(f.format) && $("dropUnits").value !== "mm" ? ` units=${$("dropUnits").value}` : ""),
              label: `import ${f.path} as ${name}` };
     }
     $("dropModal").hidden = true; E.drop = null;
@@ -1183,8 +1193,8 @@
     if (isPending(p.id)) b.push(["pd", "pending"]);
     const mat = effective(p, "material");
     if (p.material_error || (!mat && effective(p, "enabled"))) b.push(["er", mat ? "material?" : "no material"]);
-    if (p.rep.mode === "exact") b.push(["ex", "exact"]); else b.push(["", p.rep.type === "stl" ? "stl" : "mesh"]);
-    if (p.rep.mode === "mesh" && p.rep.tol_met === false && p.rep.type !== "stl") b.push(["wa", "tol"]);
+    if (p.rep.mode === "exact") b.push(["ex", "exact"]); else b.push(["", MESH_FILE.has(p.rep.type) ? p.rep.type : "mesh"]);
+    if (p.rep.mode === "mesh" && p.rep.tol_met === false && !MESH_FILE.has(p.rep.type)) b.push(["wa", "tol"]);
     if (p.rep.mode === "mesh" && p.rep.watertight === false) b.push(["wa", "open"]);
     if (p.cad && p.cad.deviates) b.push(["mv", "moved"]);
     if (!effective(p, "enabled")) b.push(["", "excluded"]);
@@ -1364,10 +1374,10 @@
   const COMMON = ["G4_Al", "G4_Cu", "G4_STAINLESS-STEEL", "G4_Fe", "G4_Ti", "G4_W", "G4_Pb", "G4_Si", "G4_KAPTON", "G4_MYLAR",
     "G4_PLASTIC_SC_VINYLTOLUENE", "G4_POLYSTYRENE", "G4_POLYETHYLENE", "G4_TEFLON", "G4_BRASS", "G4_AIR", "G4_Galactic", "G4_WATER"];
   const picker = { ps: [], items: [], act: 0, onPick: null };
-  async function openPickerFor(title, x, y, onPick) {
-    if (dirtyBlock()) return;
+  async function openPickerFor(title, x, y, onPick, opts = {}) {   // opts.nistOnly: for a new project (no materials of this file)
+    if (!opts.anyState && dirtyBlock()) return;
     try { await loadNist(); } catch (e) { toast(e.message, true); return; }
-    picker.ps = []; picker.onPick = onPick;
+    picker.ps = []; picker.onPick = onPick; picker.nistOnly = !!opts.nistOnly;
     const pk = $("picker"); pk.hidden = false;
     pk.style.left = Math.max(6, Math.min(x, window.innerWidth - 340)) + "px";
     pk.style.top = Math.max(6, Math.min(y, window.innerHeight - 380)) + "px";
@@ -1387,7 +1397,7 @@
       : `material of ${ps.length} selected parts (now: ${mats.size === 1 ? [...mats][0] : mats.size + " different"})`;
     $("pickInput").value = ""; renderPicker(); $("pickInput").focus();
   }
-  function closePicker() { $("picker").hidden = true; picker.ps = []; picker.onPick = null; }
+  function closePicker() { $("picker").hidden = true; picker.ps = []; picker.onPick = null; picker.nistOnly = false; }
   function densityOf(name) {
     const u = S.scene && S.scene.materials && S.scene.materials[name];
     if (u) return u.density;
@@ -1396,7 +1406,7 @@
   }
   function renderPicker() {
     const q = $("pickInput").value.trim().toLowerCase();
-    const user = Object.values(S.scene.materials || {}).map(m => ({ name: m.name, density: m.density, user: true }));
+    const user = picker.nistOnly ? [] : Object.values(S.scene.materials || {}).map(m => ({ name: m.name, density: m.density, user: true }));
     const byName = new Map(S.nist.map(m => [m.name, m]));
     const ordered = [...user, ...COMMON.filter(n => byName.has(n)).map(n => byName.get(n)), ...S.nist.filter(m => !COMMON.includes(m.name))];
     picker.items = ordered.filter(m => !q || m.name.toLowerCase().includes(q)).slice(0, 200);
@@ -1487,7 +1497,7 @@
     let f;
     try { f = await api("/api/measure", Object.assign({ what: "point", text: S.text, part: it.p.id, point: hit.point.toArray(), snap_mm: 12 * wpp }, matToOp(it.mesh.matrix))); }
     catch (err) { toast("exact measurement failed: " + err.message, true); return base; }
-    if (!f.exact || !f.surface) return Object.assign(base, { kind: it.p.rep.type === "stl" ? "on the STL mesh (no exact geometry)" : base.kind });
+    if (!f.exact || !f.surface) return Object.assign(base, { kind: MESH_FILE.has(it.p.rep.type) ? `on the ${it.p.rep.type.toUpperCase()} mesh (no exact geometry)` : base.kind });
     const s = f.surface, sdir = s.normal ? V3(s.normal) : s.axis_dir ? V3(s.axis_dir) : null;
     const out = { part: shortName(it), exact: true, dir: sdir || meshN, dirKind: s.normal ? "normal" : s.axis_dir ? "axis" : "mesh normal", surface: s.type };
     if (e.shiftKey) {
@@ -1998,7 +2008,7 @@
   }
   $("status").addEventListener("click", () => { setTab("code"); setCodeView("editor"); });
 
-  // ============================================================ CAD tab
+  // ============================================================ Projects tab: the open project's CAD files
   function renderCad() {
     if (!S.scene) return;
     const imps = S.scene.imports, t = $("impTable");
@@ -2007,18 +2017,17 @@
       t.innerHTML = `<tr><th>import</th><th>file</th><th>parts</th><th>exact</th><th>triangles</th><th>worst deviation</th><th>over tol</th><th>open meshes</th><th>max |ΔV|</th><th>CAD file tolerance</th><th>checksum</th><th></th></tr>` +
         imps.map(i => {
           const changed = S.importChanged.has(i.id);
-          const pin = i.pinned ? (i.pin_ok ? `pinned ${esc(i.pinned)}` : `<span class="changed">pinned ${esc(i.pinned)} ≠ file</span>`) : "not pinned";
+          const pin = i.pinned ? (i.pin_ok ? `locked ${esc(i.pinned)}` : `<span class="changed">locked ${esc(i.pinned)} ≠ file</span>`) : "not locked";
           return `<tr><td><b>${esc(i.id)}</b><br><span class="v">line ${i.line} · tol ${i.tol} mm · mode ${esc(i.mode)}</span></td>
             <td>${esc(i.file)}<br><span class="v">${i.format.toUpperCase()} · ${(i.size / 1e6).toFixed(2)} MB</span>${changed ? '<br><span class="changed">changed on disk</span>' : ""}</td>
             <td class="num">${i.parts}</td><td class="num">${i.exact}</td><td class="num">${i.ntri.toLocaleString()}</td>
-            <td class="num ${i.worst_deviation > i.tol * (1 + 1e-9) ? "bad" : "good"}">${i.format === "stl" ? "—" : i.worst_deviation.toFixed(4) + " mm"}</td>
+            <td class="num ${i.worst_deviation > i.tol * (1 + 1e-9) ? "bad" : "good"}">${MESH_FILE.has(i.format) ? "—" : i.worst_deviation.toFixed(4) + " mm"}</td>
             <td class="num ${i.tol_misses ? "bad" : ""}">${i.tol_misses}</td><td class="num ${i.not_watertight ? "bad" : ""}">${i.not_watertight}</td>
-            <td class="num">${i.format === "stl" ? "—" : i.max_dvol_pct.toFixed(4) + " %"}</td>
-            <td class="num ${i.max_brep_tolerance > i.tol ? "bad" : ""}" title="largest edge/vertex tolerance stored in the STEP file: its own accuracy">${i.format === "stl" || i.max_brep_tolerance === undefined ? "—" : i.max_brep_tolerance.toFixed(4) + " mm"}</td>
+            <td class="num">${MESH_FILE.has(i.format) ? "—" : i.max_dvol_pct.toFixed(4) + " %"}</td>
+            <td class="num ${i.max_brep_tolerance > i.tol ? "bad" : ""}" title="largest edge/vertex tolerance stored in the STEP file: its own accuracy">${MESH_FILE.has(i.format) || i.max_brep_tolerance === undefined ? "—" : i.max_brep_tolerance.toFixed(4) + " mm"}</td>
             <td><span class="v">${esc(i.sha.slice(0, 12))}</span><br>${pin}</td>
             <td><div class="actions">
-              <button class="btn" data-act="open" data-id="${esc(i.id)}" type="button">Open in CAD</button>
-              ${i.pinned && i.pinned === i.sha.slice(0, 12) ? "" : `<button class="btn" data-act="pin" data-id="${esc(i.id)}" type="button">Pin this version</button>`}
+              ${i.pinned && i.pinned === i.sha.slice(0, 12) ? "" : `<button class="btn" data-act="pin" data-id="${esc(i.id)}" type="button" title="record this file's checksum (sha=) in the import line: a changed file is then an error until you review it">Lock version</button>`}
               ${changed ? `<button class="btn loud" data-act="compare" data-id="${esc(i.id)}" type="button">Compare with the file on disk</button>` : ""}
               ${ONSHAPE.test(i.cad || "") ? `<span class="v" style="width:100%">Onshape (read-only):</span>
                 <button class="btn sm" data-act="os-status" data-id="${esc(i.id)}" type="button" title="has the Onshape document changed since this STEP? (reads only)">changed?</button>
@@ -2027,9 +2036,7 @@
             </div></td></tr>`;
         }).join("");
     }
-    const cmd = S.config.cad_command;
-    $("cadTool").innerHTML = cmd ? `Configured: <code>${esc(cmd)}</code> (<code>{file}</code> is replaced by the imported file).`
-      : `No local CAD tool configured. Start Accelotl with <code>ACCELOTL_CAD_COMMAND="freecad {file}"</code> (or put <code>{"cad_command": "…"}</code> in <code>~/.config/accelotl/config.json</code>) to open imported files from here.`;
+    $("pjOpenName").textContent = S.path ? "· " + S.path.split("/").pop() : "";
   }
   // ---- the READ-ONLY Onshape link (cad=https://*.onshape.com/documents/...): status, materials, volumes
   const ONSHAPE = /^https:\/\/[A-Za-z0-9.-]+\.onshape\.com\/documents\//;
@@ -2079,11 +2086,8 @@
     const b = e.target.closest("button[data-act]"); if (!b) return;
     const imp = S.scene.imports.find(i => i.id === b.dataset.id); if (!imp) return;
     if (b.dataset.act.startsWith("os-")) { onshapeCheck(imp, b.dataset.act.slice(3)); return; }
-    if (b.dataset.act === "open") {
-      if (imp.cad && /^https?:\/\//.test(imp.cad)) { window.open(imp.cad, "_blank", "noopener"); return; }
-      try { const r = await api("/api/open-cad", { import: imp.id }); toast("started: " + r.command); } catch (err) { toast(err.message, true); }
-    } else if (b.dataset.act === "pin") {
-      queueOp({ op: "set_import", target: imp.id, key: "sha", value: imp.sha.slice(0, 12), label: `pin ${imp.file} to its current version (sha ${imp.sha.slice(0, 12)})` });
+    if (b.dataset.act === "pin") {
+      queueOp({ op: "set_import", target: imp.id, key: "sha", value: imp.sha.slice(0, 12), label: `lock ${imp.file} to its current version (sha ${imp.sha.slice(0, 12)})` });
       openReview();
     } else if (b.dataset.act === "compare") {
       try {
@@ -2101,26 +2105,431 @@
     const r = S.cadReport; if (!r) return;
     try {
       await api("/api/cad-accept", {});
-      S.importChanged.delete(r.import.id); $("cadDot").hidden = S.importChanged.size === 0;
+      S.importChanged.delete(r.import.id); $("projDot").hidden = S.importChanged.size === 0;
       $("cadChange").hidden = true; loadScene(r.scene);
       if (r.import.pinned && r.import.pinned !== r.import.sha.slice(0, 12)) {
-        queueOp({ op: "set_import", target: r.import.id, key: "sha", value: r.import.sha.slice(0, 12), label: `pin ${r.import.file} to the new version (sha ${r.import.sha.slice(0, 12)})` });
+        queueOp({ op: "set_import", target: r.import.id, key: "sha", value: r.import.sha.slice(0, 12), label: `lock ${r.import.file} to the new version (sha ${r.import.sha.slice(0, 12)})` });
         openReview();
       } else toast("now using the new CAD version");
     } catch (err) { toast(err.message, true); }
   });
-  async function doExport(fmt) {
-    if (S.dirty) { toast("save first: the export uses the saved file", true); return; }
+  async function doExport(fmt, opts = {}) {
+    const path = (typeof selPath === "function" && selPath()) || S.path, open = path === S.path;
+    if (open && S.dirty) { toast("save first: the export uses the saved file", true); return; }
     try {
-      toast(`exporting ${fmt.toUpperCase()}…`);
-      const r = await api("/api/export", { format: fmt, text: S.saved });
+      toast(`exporting ${baseName(path)} as ${fmt.toUpperCase()}…${open ? "" : " (compiling it first)"}`);
+      const r = await api("/api/export", Object.assign(open ? { format: fmt, text: S.saved } : { format: fmt, path }, opts.root ? { root: true } : {}));
       const div = document.createElement("div");
-      div.innerHTML = `<a href="/api/download?f=${encodeURIComponent(r.file)}">${esc(r.file)}</a> <span class="v">${esc(r.path)}</span>` + (r.notes.length ? `<br><span class="v">${r.notes.map(esc).join("<br>")}</span>` : "");
+      div.innerHTML = `<a href="/api/download?f=${encodeURIComponent(r.file)}&p=${encodeURIComponent(path)}">${esc(r.file)}</a> <span class="v">${esc(r.path)}</span>` + (r.notes.length ? `<br><span class="v">${r.notes.map(esc).join("<br>")}</span>` : "");
+      div.style.marginTop = "8px";
       $("exports").prepend(div);
     } catch (e) { toast(e.message, true); }
   }
-  $("expStep").addEventListener("click", () => doExport("step"));
-  $("expStl").addEventListener("click", () => doExport("stl"));
+  const CAD_EXPORT_WHAT = {
+    step: "every part at its simulated placement, as an assembly; CAD parts, primitives and GDML solids with their exact shape (open it in your CAD tool)",
+    iges: "as STEP, in the older IGES format (solids as B-reps, with names), for CAD tools without STEP",
+    brep: "OpenCASCADE's own format (FreeCAD, CadQuery): every shape exact, in one compound without part names",
+    stl: "the simulation's triangles as one mesh (exact parts tessellated within their tol; single precision)",
+    "3mf": "the simulation's triangles, one object per part with its name and colour, millimetres, every digit kept",
+    obj: "the simulation's triangles, one object per part with its name, every digit kept",
+    ply: "the simulation's triangles as one mesh, binary, double precision" };
+  const expFmt = $("expCadFmt");
+  { const saved = store("accelotl-exp-cad"); if (saved && CAD_EXPORT_WHAT[saved]) expFmt.value = saved; }
+  const showExpWhat = () => { $("expCadWhat").textContent = CAD_EXPORT_WHAT[expFmt.value]; };
+  expFmt.addEventListener("change", () => { store("accelotl-exp-cad", expFmt.value); showExpWhat(); });
+  showExpWhat();
+  $("expCad").addEventListener("click", () => doExport(expFmt.value));
+  $("expGdml").addEventListener("click", () => doExport("gdml", { root: $("expGdmlRoot").checked }));
+  $("expGdmlRoot").checked = store("accelotl-gdml-root") === "1";
+  $("expGdmlRoot").addEventListener("change", () => store("accelotl-gdml-root", $("expGdmlRoot").checked ? "1" : "0"));
+  $("expG4bl").addEventListener("click", () => doExport("g4bl"));
+
+  // ============================================================ Projects: the list, opening, import
+  // The list comes from the server (GET /api/projects): the .acc files in the folders the user added, plus every
+  // project opened in the GUI. Pin, archive and trash are flags in Accelotl's own list; no file is moved or deleted.
+  const PJ = { list: null, filter: "all", folder: null, search: "", sort: store("accelotl-pj-sort") || "modified",
+               open: new Set(), details: new Map(), imp: null, browse: null, dialog: null, sel: null };
+  // the two sidebars: drag their edges (double-click: the default width), kept per browser like the GUI panel
+  for (const [id, cssVar, key, DEFAULT, sign] of [["pjSplitL", "--pnav-w", "accelotl-pnav-width", 210, 1], ["pjSplitR", "--pside-w", "accelotl-pside-width", 330, -1]]) {
+    const sp = $(id), grid = sp.parentElement;
+    const cur = () => parseFloat(grid.style.getPropertyValue(cssVar)) || DEFAULT;
+    const setW = w => grid.style.setProperty(cssVar, Math.round(Math.max(150, Math.min(w, window.innerWidth * 0.45))) + "px");
+    const saved = +store(key); if (saved) setW(saved);
+    let drag = null;
+    sp.addEventListener("pointerdown", e => { e.preventDefault(); drag = { x: e.clientX, w: cur() }; sp.classList.add("drag"); document.body.classList.add("resizing"); sp.setPointerCapture && sp.setPointerCapture(e.pointerId); });
+    sp.addEventListener("pointermove", e => { if (drag) setW(drag.w + sign * (e.clientX - drag.x)); });
+    const end = () => { if (!drag) return; drag = null; sp.classList.remove("drag"); document.body.classList.remove("resizing"); store(key, String(cur())); };
+    sp.addEventListener("pointerup", end); sp.addEventListener("pointercancel", end);
+    sp.addEventListener("dblclick", () => { setW(DEFAULT); store(key, String(DEFAULT)); });
+  }
+  const baseName = p => p.split("/").pop();
+  const fmtWhen = t => {
+    if (!t) return "—";
+    const d = new Date(t * 1000), now = new Date();
+    if (d.toDateString() === now.toDateString()) return "today " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  };
+  const fmtBytes = b => b === null || b === undefined ? "—" : b < 1e3 ? b + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " kB" : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(2) + " GB";
+  async function loadProjects() {
+    try { PJ.list = await api("/api/projects"); } catch (e) { toast("could not list the projects: " + e.message, true); return; }
+    renderProjects();
+  }
+  function inFilter(p, f) {
+    if (f === "trash") return p.trashed;
+    if (p.trashed) return false;
+    if (f === "pinned") return p.pinned;
+    if (f === "archived") return p.archived;
+    return !p.archived;
+  }
+  function shownDir(p) {     // the project's folder, relative to the chosen folder it was found in
+    if (p.folder) { const rel = p.dir.slice(p.folder.length); return baseName(p.folder) + rel; }
+    return p.dir;
+  }
+  function renderProjects() {
+    const L = PJ.list; if (!L) return;
+    for (const b of $("pjFilters").querySelectorAll("button")) {
+      b.setAttribute("aria-pressed", b.dataset.f === PJ.filter);
+      b.querySelector(".n").textContent = L.projects.filter(p => inFilter(p, b.dataset.f)).length || "";
+    }
+    $("pjTitle").textContent = { all: "All projects", pinned: "Pinned", archived: "Archived", trash: "Trash" }[PJ.filter] +
+      (PJ.folder ? " · " + baseName(PJ.folder) : "");
+    $("pjFolders").innerHTML = L.folders.map(f => `<div data-folder="${esc(f.path)}" aria-pressed="${PJ.folder === f.path}" title="${esc(f.path)}${f.exists ? "" : " (not found)"}">
+        <span class="fn">${esc(f.path)}</span><span class="n">${f.exists ? f.projects : "!"}</span>
+        <button class="x" type="button" data-remove="${esc(f.path)}" title="remove from the list (the folder and its files stay)">✕</button></div>`).join("")
+      || `<p class="v" style="margin:0;font-size:12px">No folders yet: add the folders that hold your .acc files.</p>`;
+    $("pjRegistry").textContent = `list kept in ${L.registry}`;
+    const q = PJ.search.toLowerCase();
+    let rows = L.projects.filter(p => inFilter(p, PJ.filter) && (!PJ.folder || p.folder === PJ.folder) &&
+      (!q || (p.name + " " + p.title + " " + p.path).toLowerCase().includes(q)));
+    const key = { name: p => p.name.toLowerCase(), modified: p => -(p.modified || 0), opened: p => -(p.opened || 0) }[PJ.sort];
+    rows.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.path < b.path ? -1 : 1));
+    const arrow = k => PJ.sort === k ? (k === "name" ? " ↑" : " ↓") : "";
+    $("pjTable").innerHTML = `<tr><th></th><th data-sort="name">name${arrow("name")}</th><th>folder</th><th data-sort="modified">last modified${arrow("modified")}</th><th data-sort="opened">last opened${arrow("opened")}</th><th></th></tr>` +
+      rows.map(p => {
+        const open = PJ.open.has(p.path);
+        return `<tr class="prow${open ? " open" : ""}${p.missing ? " missing" : ""}${p.path === selPath() ? " sel" : ""}" data-path="${esc(p.path)}" aria-selected="${p.path === selPath()}">
+          <td style="width:1%"><button class="star${p.pinned ? " on" : ""}" type="button" data-act="pin" title="${p.pinned ? "unpin" : "pin (favourite)"}" aria-label="pin">${p.pinned ? "★" : "☆"}</button></td>
+          <td><span class="pname" data-act="open" title="${p.active ? "show it in the GUI tab" : "open this project"}">${esc(p.name)}</span>${p.active ? '<span class="active-tag">Active</span>' : ""}${p.missing ? '<span class="tag">missing</span>' : ""}${p.archived && PJ.filter !== "archived" ? '<span class="tag">archived</span>' : ""}
+            <div class="ptitle">${esc(p.title || "")}</div></td>
+          <td><div class="pdir" title="${esc(p.dir)}">${esc(shownDir(p))}</div></td>
+          <td class="when">${fmtWhen(p.modified)}</td><td class="when">${fmtWhen(p.opened)}</td>
+          <td class="pact"><button class="btn sm" type="button" data-act="menu" title="actions" aria-label="actions">⋯</button>
+            <button class="btn sm" type="button" data-act="details" title="details" aria-expanded="${open}" aria-label="details"><span class="arrow">▾</span></button></td></tr>` +
+          (open ? `<tr class="pdetails" data-path="${esc(p.path)}"><td colspan="6">${detailsHtml(p)}</td></tr>` : "");
+      }).join("");
+    const none = !rows.length;
+    $("pjEmpty").hidden = !none;
+    $("pjEmpty").textContent = none ? (q ? "No project matches the search." : PJ.filter === "trash" ? "The trash is empty." :
+      PJ.filter === "archived" ? "No archived projects." : PJ.filter === "pinned" ? "No pinned projects: click a ☆ to pin one." : "No projects here yet.") : "";
+    renderExportTarget();
+  }
+  // the project the Export sidebar works on: the one clicked in the list (else the open one)
+  function selPath() { return PJ.sel || S.path; }
+  function renderExportTarget() {
+    const p = (PJ.list && PJ.list.projects.find(x => x.path === selPath())) || { path: S.path, name: baseName(S.path || "").replace(/\.acc$/, ""), active: true };
+    $("pjExpName").textContent = p.path ? "· " + baseName(p.path) : "";
+    $("pjExpName").title = p.path || "";
+    const bad = p.missing || !p.path;
+    for (const id of ["expCad", "expGdml", "expG4bl"]) if ($(id)) $(id).disabled = bad;
+    $("pjExpWhat").textContent = p.active ? "The open project's geometry as simulated (its saved file). Click another project in the list to export that one."
+      : `${baseName(p.path)} as simulated (its saved file; it is compiled here without opening it).`;
+  }
+  function detailsHtml(p) {
+    const d = PJ.details.get(p.path);
+    if (!d) return `<span class="v">loading…</span>`;
+    if (d.error) return `<span class="v">${esc(d.error)}</span>`;
+    const parts = [`${d.parts} part${d.parts === 1 ? "" : "s"}`, d.detectors && `${d.detectors} virtual detector${d.detectors === 1 ? "" : "s"}`,
+      `${d.imports.length} CAD import${d.imports.length === 1 ? "" : "s"}`, d.materials && `${d.materials} material${d.materials === 1 ? "" : "s"} defined`,
+      d.fields && `${d.fields} field${d.fields === 1 ? "" : "s"}`, d.triggers && `${d.triggers} trigger${d.triggers === 1 ? "" : "s"}`, d.beam ? "beam" : "no beam yet"].filter(Boolean).join(" · ");
+    const imps = d.imports.map(i => `<code>${esc(i.file)}</code> <span class="v">${i.format.toUpperCase()}${i.exists ? " · " + fmtBytes(i.size) : ""}</span>${i.exists ? "" : ' <span class="tag">missing</span>'}`).join("<br>") || '<span class="v">none</span>';
+    const run = d.run ? `${d.run.events ?? "?"} events · ${d.run.threads ?? "?"} thread${d.run.threads === 1 ? "" : "s"}${d.run.seconds !== undefined && d.run.seconds !== null ? " · " + d.run.seconds.toFixed(1) + " s" : ""} · ${fmtWhen(d.run.when)}
+        <span class="v">${d.run.current ? "(from the current file)" : "(from an earlier version of the file)"}</span><br><code>${esc(d.run.dir)}</code>` : '<span class="v">not run yet</span>';
+    const acts = p.trashed ? [["restore", "Restore"], ["forget", "Remove from the list"]] :
+      [["open", p.active ? "Show in the GUI" : "Open"], ["rename", "Rename…"], ["duplicate", "Duplicate"], ["archive", p.archived ? "Unarchive" : "Archive"], ["trash", "Move to trash"]];
+    return `${d.description.length ? `<p class="pdesc">${esc(d.description.join("\n"))}</p>` : ""}
+      <div class="pdgrid"><span>file</span><span><code>${esc(d.path)}</code> <button class="btn sm" type="button" data-act="copy">copy path</button></span>
+        <span>contents</span><span>${parts}</span><span>CAD files</span><span>${imps}</span><span>last run</span><span>${run}</span>
+        <span>exports</span><span>${d.nexports ? `${d.nexports} file${d.nexports === 1 ? "" : "s"} in exports/ (latest: <code>${esc(d.exports[d.exports.length - 1])}</code>)` : '<span class="v">none</span>'}</span>
+        <span>size</span><span>${d.lines} lines · ${fmtBytes(d.size)} · modified ${new Date(d.modified * 1000).toLocaleString()}</span></div>
+      <div class="actions">${acts.map(([a, t]) => `<button class="btn sm" type="button" data-act="${a}">${t}</button>`).join("")}</div>`;
+  }
+  async function toggleDetails(p) {
+    if (PJ.open.has(p.path)) { PJ.open.delete(p.path); renderProjects(); return; }
+    PJ.open.add(p.path); renderProjects();
+    try { PJ.details.set(p.path, await api("/api/projects", { action: "details", path: p.path })); }
+    catch (e) { PJ.details.set(p.path, { error: e.message }); }
+    renderProjects();
+  }
+  async function projectAction(act, p, ev) {
+    const call = async (body, msg) => {
+      try { const r = await api("/api/projects", Object.assign({ path: p.path }, body)); if (msg) toast(msg); PJ.details.delete(p.path); await loadProjects(); return r; }
+      catch (e) { toast(e.message, true); return null; }
+    };
+    if (act === "open") return openProject(p.path);
+    if (act === "details") return toggleDetails(p);
+    if (act === "menu") return projectMenu(p, ev);
+    if (act === "pin") return call({ action: "pin", value: !p.pinned });
+    if (act === "archive") return call({ action: "archive", value: !p.archived }, p.archived ? `${p.name} is back in All projects` : `${p.name} archived`);
+    if (act === "trash") return call({ action: "trash", value: true }, `${p.name} moved to the trash (the file stays on disk)`);
+    if (act === "restore") return call({ action: "trash", value: false }, `${p.name} restored`);
+    if (act === "forget") return call({ action: "forget" }, `${p.name} removed from the list (the file stays on disk)`);
+    if (act === "duplicate") { const r = await call({ action: "duplicate" }); if (r) toast("duplicated as " + baseName(r.path)); return; }
+    if (act === "rename") return openNameDialog("rename", p);
+    if (act === "copy") { try { await navigator.clipboard.writeText(p.path); toast("path copied"); } catch (e) { toast(p.path); } }
+  }
+  function projectMenu(p, ev) {
+    closeProjectMenu();
+    const m = document.createElement("div"); m.className = "pmenu"; m.id = "pjMenu";
+    const items = p.trashed ? [["restore", "Restore"], ["forget", "Remove from the list", "danger"]] :
+      [["open", p.active ? "Show in the GUI" : "Open"], ["rename", "Rename…"], ["duplicate", "Duplicate"], ["pin", p.pinned ? "Unpin" : "Pin"],
+       ["archive", p.archived ? "Unarchive" : "Archive"], ["copy", "Copy the path"], ["trash", "Move to trash", "danger"]].concat(
+        !p.in_folder && !p.active ? [["forget", "Remove from the list"]] : []);
+    m.innerHTML = items.map(([a, t, c]) => `<button type="button" data-act="${a}" class="${c || ""}">${t}</button>`).join("");
+    document.body.appendChild(m);
+    const r = (ev && ev.target.getBoundingClientRect) ? ev.target.getBoundingClientRect() : { left: 100, bottom: 100 };
+    m.style.left = Math.max(6, Math.min(r.left - 120, window.innerWidth - 200)) + "px";
+    m.style.top = Math.min(r.bottom + 4, window.innerHeight - 260) + "px";
+    m.addEventListener("click", e => { const b = e.target.closest("button[data-act]"); if (!b) return; closeProjectMenu(); projectAction(b.dataset.act, p, e); });
+    setTimeout(() => document.addEventListener("pointerdown", outsideMenu, true), 0);
+  }
+  function outsideMenu(e) { if (!e.target.closest("#pjMenu")) closeProjectMenu(); }
+  function closeProjectMenu() { const m = $("pjMenu"); if (m) m.remove(); document.removeEventListener("pointerdown", outsideMenu, true); }
+  $("pjTable").addEventListener("click", e => {
+    const th = e.target.closest("th[data-sort]");
+    if (th) { PJ.sort = th.dataset.sort; store("accelotl-pj-sort", PJ.sort); renderProjects(); return; }
+    const b = e.target.closest("[data-act]"), tr = e.target.closest("tr[data-path]");
+    if (!tr || !PJ.list) return;
+    const p = PJ.list.projects.find(x => x.path === tr.dataset.path); if (!p) return;
+    if (b) projectAction(b.dataset.act, p, e);
+    else if (tr.classList.contains("prow")) { PJ.sel = p.path; renderProjects(); }
+  });
+  $("pjFilters").addEventListener("click", e => { const b = e.target.closest("button[data-f]"); if (b) { PJ.filter = b.dataset.f; renderProjects(); } });
+  $("pjFolders").addEventListener("click", async e => {
+    const x = e.target.closest("button[data-remove]");
+    if (x) {
+      try { await api("/api/projects", { action: "remove-folder", folder: x.dataset.remove }); if (PJ.folder === x.dataset.remove) PJ.folder = null; toast("folder removed from the list (its files stay)"); loadProjects(); }
+      catch (err) { toast(err.message, true); }
+      return;
+    }
+    const d = e.target.closest("div[data-folder]"); if (!d) return;
+    PJ.folder = PJ.folder === d.dataset.folder ? null : d.dataset.folder; renderProjects();
+  });
+  $("pjSearch").addEventListener("input", () => { PJ.search = $("pjSearch").value.trim(); renderProjects(); });
+
+  // ---- switching projects: unsaved changes first (Save and Exit / Don't Save and Exit / Cancel)
+  function hasUnsaved() { return S.dirty || S.pending.length > 0; }
+  function confirmLeave(then) {
+    if (!hasUnsaved()) { then(); return; }
+    const n = S.pending.length;
+    $("unsavedTitle").textContent = `${baseName(S.path)} has unsaved changes`;
+    $("unsavedText").textContent = S.dirty ? "Your edits in the code are not saved." :
+      `${n} change${n === 1 ? "" : "s"} from the 3D view ${n === 1 ? "is" : "are"} not kept in the file yet. Save and Exit keeps ${n === 1 ? "it" : "all of them"}.`;
+    $("unsavedModal").hidden = false;
+    PJ.leave = then;
+    $("unsavedSave").focus();
+  }
+  $("unsavedCancel").addEventListener("click", () => { $("unsavedModal").hidden = true; PJ.leave = null; });
+  $("unsavedDiscard").addEventListener("click", () => { $("unsavedModal").hidden = true; const f = PJ.leave; PJ.leave = null; if (f) f(); });
+  $("unsavedSave").addEventListener("click", async () => {
+    const f = PJ.leave;
+    if (S.dirty) await save();
+    else if (S.pending.length) { const p = await ensureProposal(); if (p) await acceptChanges(p.changes.map(c => c.id)); }
+    if (hasUnsaved()) return;          // saving failed (the message is shown): stay
+    $("unsavedModal").hidden = true; PJ.leave = null;
+    if (f) f();
+  });
+  window.addEventListener("beforeunload", e => { if (!S.leaving && hasUnsaved()) { e.preventDefault(); e.returnValue = ""; } });
+  function openProject(path) {
+    if (path === S.path) { setTab("sim"); return; }
+    confirmLeave(async () => {
+      toast(`opening ${baseName(path)}… (a large CAD import takes a while the first time)`);
+      try { await api("/api/projects", { action: "open", path }); }
+      catch (e) { toast(e.message, true); loadProjects(); return; }
+      S.leaving = true;
+      location.reload();
+    });
+  }
+
+  // ---- folders: the chooser (a small file browser on the server's file system)
+  async function browseTo(dir) {
+    let r;
+    try { r = await api("/api/projects", { action: "browse", dir, exts: PJ.browse.exts }); } catch (e) { toast(e.message, true); return; }
+    PJ.browse.dir = r.path; PJ.browse.sel = null; PJ.browse.parent = r.parent;
+    $("browsePath").value = r.path;
+    const files = PJ.browse.mode === "file" ? r.acc : [];
+    $("browseList").innerHTML = r.dirs.map(d => `<div data-dir="${esc(d)}">📁 ${esc(d)}</div>`).join("") +
+      (PJ.browse.mode === "folder" && r.acc.length ? `<div class="none">${r.acc.length} .acc file${r.acc.length === 1 ? "" : "s"} here</div>` : "") +
+      files.map(f => `<div class="acc" data-file="${esc(f)}">${esc(f)}</div>`).join("") ||
+      `<div class="none">${PJ.browse.mode === "file" ? `no folders or ${PJ.browse.exts.join(" ")} files here` : "no subfolders"}</div>`;
+    $("browseOk").disabled = PJ.browse.mode === "file";
+  }
+  function openBrowser(mode, title, ok, start, then, exts) {
+    PJ.browse = { mode, then, dir: null, sel: null, exts: exts || [".acc"] };
+    $("browseTitle").textContent = title; $("browseOk").textContent = ok;
+    $("browseModal").hidden = false;
+    browseTo(start || (S.path ? S.path.split("/").slice(0, -2).join("/") || "/" : null));
+  }
+  $("browseList").addEventListener("click", e => {
+    const d = e.target.closest("[data-dir]"), f = e.target.closest("[data-file]");
+    if (d) browseTo(PJ.browse.dir.replace(/\/$/, "") + "/" + d.dataset.dir);
+    if (f) { for (const x of $("browseList").querySelectorAll(".sel")) x.classList.remove("sel"); f.classList.add("sel"); PJ.browse.sel = f.dataset.file; $("browseOk").disabled = false; }
+  });
+  $("browseList").addEventListener("dblclick", e => { const f = e.target.closest("[data-file]"); if (f) { PJ.browse.sel = f.dataset.file; $("browseOk").click(); } });
+  $("browseUp").addEventListener("click", () => { if (PJ.browse.parent) browseTo(PJ.browse.parent); });
+  $("browseGo").addEventListener("click", () => browseTo($("browsePath").value.trim()));
+  $("browsePath").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); browseTo($("browsePath").value.trim()); } });
+  $("browseCancel").addEventListener("click", () => { $("browseModal").hidden = true; PJ.browse = null; });
+  $("browseOk").addEventListener("click", () => {
+    const b = PJ.browse; if (!b) return;
+    const picked = b.mode === "file" ? (b.sel ? b.dir.replace(/\/$/, "") + "/" + b.sel : null) : b.dir;
+    if (!picked) return;
+    $("browseModal").hidden = true; PJ.browse = null;
+    b.then(picked);
+  });
+  $("pjAddFolder").addEventListener("click", () => openBrowser("folder", "add a folder: its .acc files (and those in its subfolders) are listed", "Add this folder", null, async dir => {
+    try { await api("/api/projects", { action: "add-folder", folder: dir }); toast("folder added"); PJ.folder = null; loadProjects(); }
+    catch (e) { toast(e.message, true); }
+  }));
+  $("pjOpenFile").addEventListener("click", () => openBrowser("file", "open an .acc file", "Open", null, path => openProject(path)));
+
+  // ---- new project / rename (one small dialog)
+  function folderChoices(sel, preferred) {
+    const L = PJ.list || { folders: [] };
+    const opts = L.folders.filter(f => f.exists).map(f => f.path);
+    const here = S.path ? S.path.split("/").slice(0, -2).join("/") || "/" : null;   // next to the open project's folder
+    if (here && !opts.includes(here)) opts.push(here);
+    if (preferred && !opts.includes(preferred)) opts.unshift(preferred);
+    sel.innerHTML = opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("") + `<option value="__browse">another folder…</option>`;
+    sel.value = preferred || opts[0] || "__browse";
+    sel.dataset.last = sel.value;
+  }
+  function watchFolderSelect(sel, after) {
+    sel.addEventListener("change", () => {
+      if (sel.value !== "__browse") { sel.dataset.last = sel.value; if (after) after(); return; }
+      const back = sel.dataset.last; sel.value = back;
+      openBrowser("folder", "choose the folder", "Use this folder", back, dir => { folderChoices(sel, dir); if (after) after(); });
+    });
+  }
+  const newWhere = () => { const n = $("newName").value.trim() || "NAME"; $("newWhere").textContent = PJ.dialog && PJ.dialog.mode === "new" ? `creates ${$("newFolder").value}/${n}/${n}.acc` : ""; };
+  watchFolderSelect($("newFolder"), newWhere);
+  $("newName").addEventListener("input", newWhere);
+  function openNameDialog(mode, p) {
+    PJ.dialog = { mode, p };
+    $("newTitle").textContent = mode === "new" ? "new project" : `rename ${p.name}`;
+    $("newFolder").parentElement.hidden = mode !== "new";
+    $("newName").value = mode === "new" ? "" : p.name;
+    $("newOk").textContent = mode === "new" ? "Create and open" : "Rename";
+    if (mode === "new") folderChoices($("newFolder"));
+    $("newWhere").textContent = mode === "rename" ? "Renames the .acc file only (its folder, CAD files and earlier results stay where they are)." : "";
+    newWhere();
+    $("newModal").hidden = false; $("newName").focus(); $("newName").select();
+  }
+  $("pjNew").addEventListener("click", () => openNameDialog("new"));
+  $("newCancel").addEventListener("click", () => { $("newModal").hidden = true; PJ.dialog = null; });
+  $("newName").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("newOk").click(); } });
+  $("newOk").addEventListener("click", async () => {
+    const dlg = PJ.dialog; if (!dlg) return;
+    const name = $("newName").value.trim();
+    try {
+      if (dlg.mode === "new") {
+        const r = await api("/api/projects", { action: "new", folder: $("newFolder").value, name });
+        $("newModal").hidden = true; PJ.dialog = null;
+        await loadProjects();
+        openProject(r.path);
+      } else {
+        const r = await api("/api/projects", { action: "rename", path: dlg.p.path, name });
+        $("newModal").hidden = true; PJ.dialog = null;
+        if (dlg.p.active) { S.path = r.path; $("filePath").textContent = r.path; }
+        PJ.open.delete(dlg.p.path); PJ.details.delete(dlg.p.path);
+        toast(`renamed to ${baseName(r.path)}`); loadProjects();
+      }
+    } catch (e) { toast(e.message, true); }
+  });
+
+  // ---- import: a CAD file -> a new project (with the measured accuracy of every part)
+  // the type chosen above the drop zone filters what upload…/choose on disk… offer (a dropped file can be any)
+  const kindExts = k => k === "all" ? [].concat(...Object.values(FORMAT_EXT)) : k === "cad" ? [].concat(...CAD_KINDS.map(c => FORMAT_EXT[c])) : FORMAT_EXT[k];
+  const impKind = $("pjImpKind");
+  { const saved = store("accelotl-imp-kind"); if (saved && [...impKind.options].some(o => o.value === saved)) impKind.value = saved; }
+  const setAccept = () => { $("pjFile").setAttribute("accept", kindExts(impKind.value).join(",")); };
+  impKind.addEventListener("change", () => { store("accelotl-imp-kind", impKind.value); setAccept(); });
+  setAccept();
+  const FMT_LABEL = { step: "STEP", iges: "IGES", brep: "BREP", stl: "STL", "3mf": "3MF", obj: "OBJ", ply: "PLY", gdml: "GDML", g4bl: "G4beamline" };
+  // file: an uploaded File, or {name, path} for a file on disk (read in place)
+  function chooseImport(file) {
+    if (!file) return;
+    const fmt = formatOf(file.name);
+    if (!fmt) { toast("import a CAD file (STEP, IGES, BREP, STL, 3MF, OBJ, PLY), GDML or G4beamline (.g4bl)", true); return; }
+    PJ.imp = { file, fmt, material: null };
+    $("pjImportForm").hidden = false; $("pjImpResult").hidden = true; $("pjImpState").textContent = "";
+    $("pjImpFile").textContent = file.path ? `${file.path} · ${FMT_LABEL[fmt]} · on disk`
+      : `${file.name} · ${FMT_LABEL[fmt]} · ${fmtBytes(file.size)}` +
+        (fmt === "g4bl" ? " · uploaded alone: .tess, beam and include files next to it are not found (use choose on disk…)" : "");
+    let n = file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_.+-]+/g, "_").replace(/^[^A-Za-z0-9_]+/, "").slice(0, 100) || "project";
+    $("pjImpName").value = n;
+    folderChoices($("pjImpFolder"));
+    $("pjImpMatRow").hidden = fmt === "gdml" || fmt === "g4bl"; $("pjImpMat").textContent = "choose…";
+    $("pjImpUnitsRow").hidden = !UNITLESS.has(fmt); $("pjImpUnits").value = "mm";
+    $("pjImpTolRow").hidden = MESH_FILE.has(fmt) || fmt === "g4bl";
+  }
+  $("pjChooseDisk").addEventListener("click", () => openBrowser("file", "import a file from disk (STEP, STL, GDML, G4beamline)", "Choose", null,
+    p => chooseImport({ name: baseName(p), path: p }), kindExts(impKind.value)));
+  watchFolderSelect($("pjImpFolder"));
+  $("pjChoose").addEventListener("click", () => $("pjFile").click());
+  $("pjFile").addEventListener("change", () => { chooseImport($("pjFile").files[0]); $("pjFile").value = ""; });
+  // a file dropped anywhere on the Projects tab is imported (the drop zone lights up)
+  const pjDrop = $("pjDrop"), pjTab = $("tab-projects");
+  pjTab.addEventListener("dragover", e => { if (!e.dataTransfer || ![...(e.dataTransfer.types || [])].includes("Files")) return; e.preventDefault(); pjDrop.classList.add("over"); });
+  pjTab.addEventListener("dragleave", e => { if (!pjTab.contains(e.relatedTarget)) pjDrop.classList.remove("over"); });
+  pjTab.addEventListener("drop", e => { if (!e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); pjDrop.classList.remove("over"); chooseImport(e.dataTransfer.files[0]); });
+  $("pjImpMat").addEventListener("click", e => openPickerFor("material of the imported parts", e.clientX - 300, e.clientY, m => { PJ.imp.material = m; $("pjImpMat").textContent = m; }, { nistOnly: true, anyState: true }));
+  $("pjImpCancel").addEventListener("click", () => { PJ.imp = null; $("pjImportForm").hidden = true; $("pjImpState").textContent = ""; });
+  $("pjImpGo").addEventListener("click", async () => {
+    const im = PJ.imp; if (!im || im.busy) return;
+    if (CAD_KINDS.includes(im.fmt) && !im.material) { toast("choose the material of the parts first (CAD files carry none)", true); return; }
+    const q = new URLSearchParams({ folder: $("pjImpFolder").value, name: $("pjImpName").value.trim(), file: im.file.name });
+    if (im.material && im.fmt !== "gdml") q.set("material", im.material);
+    if (UNITLESS.has(im.fmt)) q.set("units", $("pjImpUnits").value);
+    else if (!MESH_FILE.has(im.fmt) && $("pjImpTol").value.trim()) q.set("tol", $("pjImpTol").value.trim());
+    im.busy = true; $("pjImpGo").disabled = true;
+    $("pjImpState").textContent = (im.file.path ? "reading" : `uploading ${fmtBytes(im.file.size)} and reading`) +
+      (im.fmt === "g4bl" ? " and converting the G4beamline file…" : " every part (meshing a large STEP file takes minutes the first time)…");
+    try {
+      let r;
+      if (im.file.path) r = await api("/api/projects", Object.assign({ action: "import", source: im.file.path }, Object.fromEntries(q.entries())));
+      else {
+        const body = im.file.arrayBuffer ? new Uint8Array(await im.file.arrayBuffer()) : im.file;
+        const resp = await fetch("/api/projects/import?" + q.toString(), { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Accelotl-Token": TOKEN }, body });
+        r = await resp.json().catch(() => ({ error: resp.statusText }));
+        if (!resp.ok) throw new Error(r.error || resp.statusText);
+      }
+      PJ.imp = null; $("pjImportForm").hidden = true; $("pjImpState").textContent = "";
+      showImportResult(r);
+      loadProjects();
+    } catch (e) { $("pjImpState").textContent = ""; toast(e.message, true); }
+    finally { im.busy = false; $("pjImpGo").disabled = false; }
+  });
+  function showImportResult(r) {
+    const i = r.import || {}, box = $("pjImpResult");
+    const dev = MESH_FILE.has(i.format) ? "— (a mesh)" : (i.worst_deviation ?? 0).toFixed(4) + " mm";
+    const rows = [["parts", i.parts], ["exact parts", i.exact], ["triangles", (i.ntri || 0).toLocaleString()],
+      ["worst deviation", dev, !MESH_FILE.has(i.format) && i.worst_deviation > i.tol * (1 + 1e-9) ? "bad" : "good"],
+      ["over tol", i.tol_misses, i.tol_misses ? "bad" : ""], ["open meshes", i.not_watertight, i.not_watertight ? "bad" : ""],
+      ["max |ΔV|", MESH_FILE.has(i.format) ? "—" : (i.max_dvol_pct ?? 0).toFixed(4) + " %"],
+      ["CAD file tolerance", MESH_FILE.has(i.format) || i.max_brep_tolerance === undefined ? "—" : i.max_brep_tolerance.toFixed(4) + " mm", i.max_brep_tolerance > i.tol ? "bad" : ""]];
+    box.className = "pres"; box.hidden = false;
+    const cv = r.conversion;
+    const conv = cv ? `<p style="margin:6px 0 2px">Converted from G4beamline: <b>${cv.parts}</b> parts, ${cv.statements} as <code>.acc</code> statements` +
+        (cv.gdml ? `, ${cv.parts - cv.statements - cv.skipped} as Geant4 solids in <code>${esc(cv.gdml)}</code>` : "") +
+        `${cv.skipped ? `, <span style="color:var(--err)">${cv.skipped} not converted</span>` : ""}; ${cv.commented} command${cv.commented === 1 ? "" : "s"} kept as comments.</p>` +
+        (cv.notes.length ? `<div class="v" style="max-height:24vh;overflow:auto;font-size:11.5px;margin-bottom:6px">${cv.notes.map(esc).join("<br>")}</div>` : "") : "";
+    box.innerHTML = `<p style="margin:10px 0 2px"><b>${esc(baseName(r.path))}</b> created</p><code style="word-break:break-all">${esc(r.path)}</code>${conv}
+      ${r.import && r.import.parts !== undefined ? `<table>${rows.map(([k, v, c]) => `<tr><td>${k}</td><td class="num ${c || ""}">${v ?? "—"}</td></tr>`).join("")}</table>` : ""}
+      ${r.errors.length ? `<p style="color:var(--err)">${r.errors.map(esc).join("<br>")}</p>` : ""}
+      ${r.warnings.length ? `<p class="v">${r.warnings.map(esc).join("<br>")}</p>` : ""}
+      <div class="actions"><button class="btn primary" type="button" id="pjImpOpen">Open the project</button></div>`;
+    $("pjImpOpen").addEventListener("click", () => openProject(r.path));
+  }
 
   // ============================================================ polling (external edits, CAD files)
   async function poll() {
@@ -2132,8 +2541,8 @@
     }
     let any = false;
     for (const i of r.imports) if (i.changed && !S.importChanged.has(i.id)) { S.importChanged.add(i.id); any = true; }
-    $("cadDot").hidden = S.importChanged.size === 0;
-    if (any) { toast("an imported CAD file changed on disk — see the CAD tab"); if (S.tab === "cad") renderCad(); }
+    $("projDot").hidden = S.importChanged.size === 0;
+    if (any) { toast("an imported CAD file changed on disk — see the Projects tab"); if (S.tab === "projects") renderCad(); }
   }
   async function reload() {
     const st = await api("/api/state");
@@ -2148,6 +2557,10 @@
       if (!$("colorPop").hidden) { $("colorPop").hidden = true; return; }
       if (!$("picker").hidden) { closePicker(); return; }
       if (!$("ctx").hidden) { closeCtx(); return; }
+      if ($("pjMenu")) { closeProjectMenu(); return; }
+      if (!$("browseModal").hidden) { $("browseCancel").click(); return; }
+      if (!$("newModal").hidden) { $("newCancel").click(); return; }
+      if (!$("unsavedModal").hidden) { $("unsavedCancel").click(); return; }
       if (!$("reviewModal").hidden) { $("reviewModal").hidden = true; S.review = null; return; }
       if (!$("ctx").hidden) { $("ctx").hidden = true; return; }
       if (V.tc && V.tc.object) { stopGizmo(); return; }

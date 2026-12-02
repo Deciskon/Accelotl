@@ -151,8 +151,84 @@ h2 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 .diags div { padding: 2px 12px; cursor: pointer; white-space: pre-wrap; } .diags div:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .diags .error b { color: var(--err); } .diags .warning b { color: var(--warn); } .diags .info b { color: var(--muted); }
 
-/* ---- CAD tab */
-.cad { flex: 1; overflow: auto; padding: 18px 22px; display: grid; gap: 18px; align-content: start; }
+/* ---- Projects tab: navigation | list (+ the open project's CAD files) | import and export */
+.projects { flex: 1; min-width: 0; display: grid; grid-template-columns: var(--pnav-w, 210px) 5px minmax(0, 1fr) 5px var(--pside-w, 330px); overflow: hidden; }
+.psplit { cursor: col-resize; position: relative; z-index: 5; margin: 0 -2px; }
+.psplit:hover, .psplit.drag { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.pnav { display: flex; flex-direction: column; gap: 6px; padding: 16px 12px; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
+.pfilters { display: grid; gap: 2px; margin: 10px 0 12px; }
+.pfilters button { display: flex; justify-content: space-between; align-items: center; text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 5px; cursor: pointer; }
+.pfilters button:hover { background: var(--soft); }
+.pfilters button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
+.pfilters .n, .pfolders .n { font: 11px var(--mono); color: var(--muted); }
+.pfolders { display: grid; gap: 2px; }
+.pfolders > div { display: flex; align-items: center; gap: 4px; padding: 3px 4px 3px 8px; border-radius: 5px; cursor: pointer; font: 12px var(--mono); }
+.pfolders > div:hover { background: var(--soft); }
+.pfolders > div[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.pfolders .fn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.pfolders .x { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 4px; }
+.pfolders .x:hover { color: var(--err); }
+.pnote { font-size: 11.5px; margin-top: 10px; word-break: break-all; }
+.pmain { overflow: auto; padding: 16px 20px 24px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.pbar { display: flex; align-items: center; gap: 12px; }
+.pbar h2 { margin: 0; font-size: 16px; }
+.pbar input { margin-left: auto; width: min(320px, 50%); padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+table.ptable { border-collapse: separate; border-spacing: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.ptable th { background: var(--soft); white-space: nowrap; }
+.ptable th[data-sort] { cursor: pointer; } .ptable th[data-sort]:hover { color: var(--accent); }
+.ptable td { vertical-align: middle; }
+.ptable tr:last-child td { border-bottom: 0; }
+.ptable tr.prow { cursor: default; }
+.ptable tr.prow:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.ptable tr.prow.sel td { background: color-mix(in srgb, var(--accent) 13%, transparent); }
+.ptable tr.prow.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.ptable .star { border: 0; background: none; cursor: pointer; font-size: 16px; line-height: 1; color: var(--muted); padding: 0 2px; }
+.ptable .star.on { color: #e8a200; }
+.ptable .pname { font-weight: 600; cursor: pointer; }
+.ptable .pname:hover { color: var(--accent); text-decoration: underline; }
+.ptable .ptitle { color: var(--muted); font-size: 12px; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ptable .pdir { font: 12px var(--mono); color: var(--muted); max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.ptable td.when { white-space: nowrap; font-size: 12.5px; color: var(--muted); }
+.ptable td.pact { white-space: nowrap; text-align: right; width: 1%; }
+.ptable .arrow { display: inline-block; transition: transform .15s; }
+.ptable tr.open .arrow { transform: rotate(180deg); }
+.ptable tr.missing .pname { text-decoration: line-through; color: var(--muted); }
+.active-tag { color: var(--ok); font-weight: 600; font-size: 12px; margin-left: 8px; }
+.tag { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; margin-left: 6px; }
+.ptable tr.pdetails td { background: var(--soft); padding: 10px 14px 12px 44px; }
+.pdgrid { display: grid; grid-template-columns: 110px 1fr; gap: 3px 12px; font-size: 12.5px; margin: 6px 0 10px; }
+.pdgrid > span:nth-child(odd) { color: var(--muted); }
+.pdgrid code { font: 12px var(--mono); word-break: break-all; }
+.pdesc { margin: 0 0 4px; color: var(--fg); white-space: pre-wrap; font-size: 12.5px; }
+.psec { margin: 10px 0 -4px; }
+.pside { overflow-y: auto; padding: 16px 14px; display: flex; flex-direction: column; gap: 14px; border-left: 1px solid var(--line); }
+.pside .card { padding: 12px 14px; }
+.pdrop { border: 2px dashed var(--line); border-radius: 8px; padding: 18px 10px; text-align: center; color: var(--muted); font-size: 12.5px; }
+.pdrop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--fg); }
+.pside .field { grid-template-columns: 70px 1fr; margin-top: 5px; }
+.pexp { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; align-items: center; font-size: 12px; margin-bottom: 8px; }
+.pexp .pk { font-weight: 600; font-size: 12.5px; }
+.pexp .pexpc { display: flex; gap: 6px; align-items: center; }
+.pexp .v { font-size: 11.5px; margin-bottom: 6px; }
+.pexp select, .pfmt select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); font-size: 12.5px; }
+.pfmt { display: flex; gap: 8px; align-items: center; margin: 0 0 8px; font-size: 12.5px; }
+.pfmt select { flex: 1; min-width: 0; }
+.pres table { font-size: 12px; margin: 6px 0 8px; } .pres td { padding: 3px 6px; }
+.pmenu { position: fixed; z-index: 25; display: grid; min-width: 170px; padding: 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 8px 24px rgba(0,0,0,.2); }
+.pmenu button { border: 0; background: none; text-align: left; padding: 5px 10px; border-radius: 4px; cursor: pointer; font-size: 13px; }
+.pmenu button:hover { background: var(--soft); } .pmenu button.danger { color: var(--err); }
+.bpath { flex: 1; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); font: 12px var(--mono); }
+.blist { border: 1px solid var(--line); border-radius: 6px; max-height: 46vh; overflow: auto; font: 12.5px var(--mono); }
+.blist div { padding: 4px 10px; cursor: pointer; border-bottom: 1px solid var(--line); }
+.blist div:last-child { border-bottom: 0; }
+.blist div:hover { background: var(--soft); } .blist div.sel { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.blist .acc { color: var(--accent); } .blist .none { color: var(--muted); cursor: default; }
+@media (max-width: 1150px) {
+  .projects { grid-template-columns: var(--pnav-w, 190px) 5px minmax(0, 1fr); grid-template-rows: auto auto; overflow: auto; }
+  .pmain, .pside { overflow: visible; }
+  #pjSplitR { display: none; }
+  .pside { grid-column: 3; border-left: 0; padding-top: 0; }
+}
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
 .card p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
 .card code { font: 12px var(--mono); background: var(--soft); padding: 1px 4px; border-radius: 3px; }

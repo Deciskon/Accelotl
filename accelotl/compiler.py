@@ -25,6 +25,9 @@ SHAPES = {
     "polycone": (("z", "rOut"), {"rIn": None, "phi0": "0", "dphi": "360"}),
 }
 PLACEMENT_KEYS = {"position", "rotation", "material", "color", "enabled", "sensitive", "stepmax"}
+BREP_FORMATS = {".step": "step", ".stp": "step", ".igs": "iges", ".iges": "iges", ".brep": "brep", ".brp": "brep"}
+MESH_FORMATS = {".stl": "stl", ".3mf": "3mf", ".obj": "obj", ".ply": "ply"}
+IMPORT_FORMATS = dict(BREP_FORMATS, **MESH_FORMATS, **{".gdml": "gdml"})
 IMPORT_KEYS = {"name", "tol", "angtol", "mode", "material", "color", "position", "rotation", "units", "sha", "cad", "cadv", "sensitive", "stepmax"}
 OVERRIDE_KEYS = {"material", "color", "mode", "tol", "angtol", "offset", "rotate", "enabled", "sensitive", "stepmax"}
 SENSITIVE = ("none", "edep", "virtual")    # virtual: every crossing is recorded (VirtualOutput), as for virtualdetector
@@ -58,10 +61,10 @@ class CadCache:
             return hit
         t = time.time()
         digest = cad.file_digest(path)
-        if fmt_ == "step":
+        if fmt_ in ("step", "iges", "brep"):
             if not cad.ocp_available():
-                raise CompileError("STEP import needs OpenCASCADE: pip install cadquery-ocp-novtk")
-            data, warns = cad.read_step(path)
+                raise CompileError(f"{fmt_.upper()} import needs OpenCASCADE: pip install cadquery-ocp-novtk")
+            data, warns = {"step": cad.read_step, "iges": cad.read_iges, "brep": cad.read_brep}[fmt_](path)
             # each solid's own geometry, hashed as read (before meshing): the meshes of parts a CAD revision did
             # not change are found again in the cache, wherever the part now is
             by_key = {}
@@ -72,8 +75,12 @@ class CadCache:
         elif fmt_ == "gdml":
             from . import gdml
             data, warns = gdml.read(path), []
-        else:
-            data, warns = cad.read_stl(path, scale), []
+        elif fmt_ == "stl":
+            from .meshio import MeshPart
+            data, warns = [MeshPart([], "stl", cad.read_stl(path, scale), Transform(), None, "stl")], []
+        else:                                   # 3mf, obj, ply: one part or several
+            from . import meshio
+            data, warns = meshio.read(path, fmt_, scale)
         entry = (st.st_mtime, st.st_size, digest, data, warns, time.time() - t)
         self.files[key] = entry
         return entry
@@ -765,9 +772,9 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     if not os.path.exists(path):
         raise ExprError(f"file '{rel}' not found")
     ext = os.path.splitext(path)[1].lower()
-    fmt_ = "step" if ext in (".step", ".stp") else "stl" if ext == ".stl" else "gdml" if ext == ".gdml" else None
+    fmt_ = IMPORT_FORMATS.get(ext)
     if fmt_ is None:
-        raise ExprError("import supports .step/.stp, .stl and .gdml files")
+        raise ExprError("import supports CAD files (.step/.stp, .igs/.iges, .brep, .stl, .3mf, .obj, .ply) and .gdml")
     iname = st.value("name") or os.path.splitext(os.path.basename(path))[0]
     iname = cad._sanitize(iname)
     if iname in names_seen:
@@ -783,7 +790,9 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     units = st.value("units", "mm")
     scale = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "inch": 25.4, "um": 1e-3}.get(units)
     if scale is None:
-        raise ExprError("units: mm, cm, m, inch or um (STL files carry no unit)")
+        raise ExprError("units: mm, cm, m, inch or um (STL, OBJ and PLY files carry no unit)")
+    if st.get("units") and fmt_ in ("step", "iges", "3mf"):
+        diag("warning", st.get("units"), f"units= does not apply: {fmt_.upper()} files carry their unit (converted to mm)")
     T_imp = transform_of(st)
     if fmt_ == "gdml":
         return _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol, angtol, T_imp)
@@ -793,7 +802,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     if pin:
         pin_ok = digest.startswith(pin.value.lower())
         if not pin_ok:
-            diag("error", pin, f"'{rel}' changed since it was pinned (sha {pin.value} -> {digest[:12]}); review the change in the CAD tab")
+            diag("error", pin, f"'{rel}' changed since its version was locked (sha {pin.value} -> {digest[:12]}); review the change in the Projects tab")
     for w in warns:
         diag("warning", st, w)
     imp = {"id": iname, "file": rel, "abs": path, "format": fmt_, "sha": digest, "pinned": pin.value if pin else None,
@@ -809,12 +818,10 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     except ExprError as e:
         diag("error", st.get("color"), str(e))
 
-    if fmt_ == "stl":
-        solids = [cad.CadSolid([iname], iname, None, Transform(), None, "stl")]
-    else:
-        solids = data
+    meshfile = fmt_ in MESH_FORMATS.values()
+    solids = data
     for sol in solids:
-        pid = iname + "/" + "/".join(sol.path) if fmt_ == "step" else iname
+        pid = iname + "/" + "/".join(sol.path) if sol.path else iname
         # overrides, in file order (later ones win)
         o = {}
         for ost in overrides:
@@ -851,13 +858,13 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
             diag("error", o["sensitive"][0] if "sensitive" in o else st.get("sensitive"), f"sensitive: one of {', '.join(SENSITIVE)}"); sens = "none"
         # representation
         rep, solid_key, T_local = None, None, Transform()
-        if fmt_ == "stl":
-            mesh = data
+        if meshfile:
+            mesh = sol.mesh
             V = mesh.volume()
-            rep = {"mode": "mesh", "type": "stl", "ntri": mesh.ntri, "watertight": mesh.watertight(),
+            rep = {"mode": "mesh", "type": fmt_, "ntri": mesh.ntri, "watertight": mesh.watertight(),
                    "deviation": 0.0, "tol_met": True, "mesh_volume": V, "brep_volume": None,
-                   "note": "STL triangles are used as they are (the file carries no exact geometry)"}
-            solid_key = f"{iname}:{digest[:12]}:stl"
+                   "note": f"{fmt_.upper()} triangles are used as they are (the file carries no exact geometry)"}
+            solid_key = f"{iname}:{digest[:12]}:stl" if fmt_ == "stl" else f"{iname}:{digest[:12]}:{fmt_}:{sol.shape_key}"
             m.solids.setdefault(solid_key, _mesh_solid(mesh))
             m.solids[solid_key]["_mesh"] = mesh
             pivot_local = _bounds_centre(mesh.bounds())
@@ -919,7 +926,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
             source={"type": "cad", "import": iname, "line": st.line,
                     "override_lines": sorted({ost.line for (_, ost) in o.values()})},
             rep=rep,
-            cad={"import": iname, "path": "/".join(sol.path) if fmt_ == "step" else "", "product": sol.name,
+            cad={"import": iname, "path": "/".join(sol.path), "product": sol.name if sol.path else iname,
                  "cad_transform": C.as_dict(), "import_transform": T_imp.as_dict(), "local_frame": T_local.as_dict(),
                  "pivot": list(pivot), "pivot_global": list(T_imp.apply(pivot)),
                  "offset": offset_txt, "rotate": rotate_txt, "deviates": deviates,
@@ -978,6 +985,7 @@ def _gdml_materials(g, m, iname, line):
     """GDML materials -> Accelotl materials: Geant4's NIST materials by name; the others defined from their
     composition (elements by Z, as Geant4's natural isotope mixtures), with density, state, temperature,
     pressure and mean excitation energy as in the file. -> {file material name: Accelotl name}"""
+    from . import gdml
     nist = materials.nist()
     out = {}
 
@@ -986,7 +994,12 @@ def _gdml_materials(g, m, iname, line):
             return out[fname]
         d = g.materials.get(fname)
         if d is None:
-            raise ExprError(f"GDML: unknown material {fname}")
+            # not defined in the file: Geant4's reader takes a material the application already built (here: defined
+            # in the .acc file before the import), else one from its NIST database
+            if gdml.clean(fname) in m.materials or gdml.clean(fname) in nist:
+                out[fname] = gdml.clean(fname)
+                return out[fname]
+            raise ExprError(f"GDML: unknown material {fname} (define it in the .acc file before the import, or in the GDML file)")
         name = d["name"]
         if name in nist:
             out[fname] = name
@@ -998,12 +1011,14 @@ def _gdml_materials(g, m, iname, line):
             kind = "elements" if kinds == {"composite"} else "fractions"
             comps = []
             for ref, n, _ in d["components"]:
-                if ref in g.elements:
-                    z = g.elements[ref]
+                if ref in g.elements or gdml.clean(ref) in materials.ELEMENTS:
+                    # an undefined element: Geant4's reader builds the NIST element of that symbol (and an element
+                    # wins over a material of the same name, as there)
+                    z = g.elements[ref] if ref in g.elements else materials.ELEMENTS.index(gdml.clean(ref)) + 1
                     if not 1 <= z <= len(materials.ELEMENTS):
                         raise ExprError(f"GDML material {name}: element with Z = {z}")
                     comps.append((materials.ELEMENTS[z - 1], int(round(n)) if kind == "elements" else n))
-                elif ref in g.materials and kind == "fractions":
+                elif kind == "fractions" and (ref in g.materials or gdml.clean(ref) in nist):
                     comps.append((resolve(ref), n))
                 else:
                     raise ExprError(f"GDML material {name}: unknown component {ref}")
@@ -1035,7 +1050,7 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
     if pin:
         pin_ok = digest.startswith(pin.value.lower())
         if not pin_ok:
-            diag("error", pin, f"'{rel}' changed since it was pinned (sha {pin.value} -> {digest[:12]}); review the change in the CAD tab")
+            diag("error", pin, f"'{rel}' changed since its version was locked (sha {pin.value} -> {digest[:12]}); review the change in the Projects tab")
     wv = g.volumes[g.world]
     wsol = g.solids[wv["solid"]]
     world = {"volume": gdml.clean(g.world), "material": gdml.clean(wv["material"]), "solid": wsol["type"]}
@@ -1239,14 +1254,14 @@ def describe(p, m):
             dims = f"{len(s['z'])} z planes, z {_num(s['z'][0])}…{_num(s['z'][-1])} mm"
         lines.append(f"exact {r['type']} · {dims}" + (" · recognised from CAD" if p.cad else ""))
     else:
-        tol_txt = "" if r.get("type") == "stl" else f" (tol {r['tol']:g})"
+        tol_txt = "" if r.get("type") in MESH_FORMATS.values() else f" (tol {r['tol']:g})"
         dev = r.get("deviation")
-        lines.append(f"mesh · {r.get('ntri', 0)} triangles" + (f" · measured deviation {dev:.4f} mm{tol_txt}" if r.get("type") != "stl" else " · from STL"))
+        lines.append(f"mesh · {r.get('ntri', 0)} triangles" + (f" · measured deviation {dev:.4f} mm{tol_txt}" if r.get("type") not in MESH_FORMATS.values() else f" · from {r['type'].upper()}"))
         extra = []
         if r.get("dvol_pct") is not None:
             extra.append(f"ΔV {r['dvol_pct']:+.4f} % vs CAD")
         extra.append("watertight" if r.get("watertight") else "NOT watertight")
-        if r.get("type") != "stl" and not r.get("tol_met", True):
+        if r.get("type") not in MESH_FORMATS.values() and not r.get("tol_met", True):
             extra.append("TOLERANCE NOT MET")
         lines.append(" · ".join(extra))
         if r.get("brep_tolerance") is not None:

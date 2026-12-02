@@ -68,6 +68,12 @@ class Mock:
                     "properties": [{"name": "DENSITY", "displayName": "Density", "value": density, "units": units}]}
         if path == "/api/documents/d/D1/w/W1/currentmicroversion":
             return {"microversion": self.microversion}
+        if path == "/api/documents" and q.get("sortColumn") == ["modifiedAt"]:
+            return {"items": [{"name": "Detector assembly", "id": "D1", "owner": {"name": "someone"}, "modifiedAt": "2026-11-30T10:00:00Z"}], "next": None}
+        if path == "/api/documents/D1":
+            return {"name": "Detector assembly", "id": "D1", "defaultWorkspace": {"id": "W1", "name": "Main"}}
+        if path == "/api/documents/d/D1/w/W1/elements":
+            return [{"name": "Parts", "id": "E1", "elementType": "PARTSTUDIO"}, {"name": "Assembly 1", "id": "E2", "elementType": "ASSEMBLY"}]
         if path == "/api/documents/d/D1/versions":
             return [{"id": "V1", "name": "first release", "createdAt": "2026-11-01T10:00:00Z", "microversion": "mv1"}]
         if path == "/api/parts/d/D1/w/W1":
@@ -135,6 +141,11 @@ class Link(unittest.TestCase):
         with self.assertRaises(onshape.OnshapeError) as e:
             bad.get("/api/documents/d/D1/versions")
         self.assertIn("401", str(e.exception))
+
+    def test_documents(self):
+        self.assertEqual(onshape.documents(self.client, 5), [{"name": "Detector assembly", "id": "D1", "owner": "someone", "modified": "2026-11-30T10:00:00Z"}])
+        self.assertEqual(onshape.document(self.client, "D1"), {"name": "Detector assembly", "id": "D1", "workspace": "W1"})
+        self.assertEqual([e["type"] for e in onshape.elements(self.client, "D1", "w", "W1")], ["PARTSTUDIO", "ASSEMBLY"])
 
     def test_status(self):
         r = onshape.status_report(self.m, "asm", self.client)

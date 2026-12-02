@@ -1,13 +1,13 @@
 # Accelotl
 
-A CAD-aware jacket around Geant4. One text file (`.acc`) describes an experiment: CAD imports (STEP/STL), primitive solids, materials, beam, detectors and run settings. A desktop-style GUI shows the geometry in 3D: select, hide, isolate, section, measure on the exact CAD geometry, move and rotate parts, assign materials. Every GUI change becomes a **reviewed edit of the text**, shown Before/After with the changed lines highlighted and kept as a whole or one change at a time. A generic Geant4 program (`accrun`) then simulates exactly the geometry the GUI shows, so CAD model and simulation cannot silently drift apart.
+A CAD-aware jacket around Geant4. One text file (`.acc`) describes an experiment: CAD imports (STEP, IGES, BREP, STL, 3MF, OBJ, PLY), primitive solids, materials, beam, detectors and run settings. A desktop-style GUI shows the geometry in 3D: select, hide, isolate, section, measure on the exact CAD geometry, move and rotate parts, assign materials. Every GUI change becomes a **reviewed edit of the text**, shown Before/After with the changed lines highlighted and kept as a whole or one change at a time. A generic Geant4 program (`accrun`) then simulates exactly the geometry the GUI shows, so CAD model and simulation cannot silently drift apart.
 
 Status: CAD round trip, reviewed GUI editing, the Geant4 runner, electromagnetic field maps (3D and radial, B and E, pulsed), per-event triggers (fields switched on by a detector hit, with a veto) and spin tracking with an optional EDM term work. Groups moving from an existing Geant4 application can import its geometry as GDML (optional; it is simulated exactly as the application builds it).
 
 ## Install
 
 Accelotl needs:
-- **Python ≥ 3.11.** OpenCASCADE is needed for STEP import/export and exact measurements; without it, everything else still works.
+- **Python ≥ 3.11.** OpenCASCADE is needed for the exact CAD formats (STEP, IGES, BREP) and exact measurements; without it, everything else still works (the mesh formats STL, 3MF, OBJ and PLY are read and written in pure Python).
 - **Geant4 11.x with `geant4-config` on `PATH`,** for the simulation.
 
 ```sh
@@ -21,25 +21,33 @@ The GUI is plain HTML/JS with three.js r128 included in `ui/vendor/`, so it has 
 ```sh
 ACCELOTL_PYTHON=/path/to/venv/bin/python                 # if not ./.venv
 ACCELOTL_GEANT4_CONFIG=/path/to/geant4/bin/geant4-config # if geant4-config is not on PATH
-ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CAD" in the GUI
+ACCELOTL_HOME=/path/to/a/persistent/folder               # optional: where the project list is kept (default ~/.config/accelotl)
 ```
 
 ## Quick start
 
 ```sh
 ./acc example demo                 # a demo project: a synthetic CAD assembly + demo.acc
-./acc gui demo/demo.acc            # the GUI: open http://127.0.0.1:8765
+./acc gui demo/demo.acc            # the GUI: open http://127.0.0.1:8765 (./acc gui alone: the project opened last)
 ./acc run demo/demo.acc            # simulate (no GUI): demo/results/demo/DetectorOutput.root
 ./acc run demo/demo.acc --check    # build the geometry in Geant4 and look for overlaps
 ./acc compile demo/demo.acc --parts
-./acc export demo/demo.acc --format step
+./acc export demo/demo.acc --format step     # or iges, brep, stl, 3mf, obj, ply, gdml, g4bl
+./acc convert beamline.g4bl                    # a G4beamline input -> beamline.acc (+ beamline_geometry.gdml)
 ```
 
 `examples/minimal/minimal.acc` is the smallest complete simulation, with no CAD. The first STEP import meshes every solid. Results are cached in `.accelotl/cache/` next to the `.acc` file, so later compiles take about a second.
 
 ## The three tabs
 
-- **Simulation** — the 3D view:
+- **Projects** — every project (`.acc` file) you work with, like the project list of an online editor:
+  - **the list** shows the `.acc` files in the folders you add (*Add a folder…*; subfolders included) and every project you have opened. The open one is marked **Active**. Search, sort by name or date, and filter: *All projects*, *Pinned* (☆, favourites), *Archived*, *Trash*. Archive and trash only file a project away in Accelotl's list; no file is moved or deleted. The list is kept in `$ACCELOTL_HOME/projects.json` (default `~/.config/accelotl/`);
+  - **the arrow** on the right of a row shows its details: the file's leading comment, what it contains, its CAD files, the last run (and whether it was made from the current file) and its exports. The **⋯** menu opens, renames, duplicates, pins, archives or trashes it. A click on a row selects the project for the Export sidebar. Both sidebars can be resized by dragging their edges (double-click: the default width);
+  - **opening** another project with unsaved edits asks first: *Save and Exit*, *Don't Save and Exit* or *Cancel*. *New project* makes `NAME/NAME.acc` in a folder you choose; *Open a file…* opens any `.acc` file;
+  - **Import** (sidebar): a CAD file (the *CAD* group of the type list: STEP, IGES, BREP with exact shapes; STL, 3MF, OBJ, PLY with triangles), a GDML or a G4beamline file becomes a new project, `NAME/NAME.acc`, with the file kept in `NAME/cad/` (uploaded, or *chosen on disk*, which reads a large file in place and lets a `.g4bl` file find the `.tess` and beam files next to it). CAD and GDML files are imported as they are: for CAD files you choose the material (and the unit for STL, OBJ and PLY, which carry none), and you see how accurately every part is represented (worst deviation, volume difference, open meshes) before opening it; a GDML project also takes the file's world volume. A `.g4bl` file is converted to `.acc` statements (see [docs/acc-format.md](docs/acc-format.md), "G4beamline"), with a report of everything that could not be converted;
+  - **Export** (sidebar) the selected project (the open one, or any other without opening it) as simulated: **CAD** (a format list: **STEP**, **IGES** and **BREP** with every shape exact, to open in a CAD tool; **STL**, **3MF**, **OBJ** and **PLY** with the simulation's triangles), **GDML** (the geometry as Geant4 builds it: the same solids, nesting and every material in full; tick *ROOT-compatible* for a file ROOT's `TGeoManager::Import` can read, which writes the two Geant4 solids ROOT does not know, multi-unions and generic polycones, as the same shapes made of unions and polycones) or **.g4bl** (G4beamline input);
+  - **the open project's CAD files** with their measured accuracy (deviation, volume difference, watertightness, and the CAD file's own tolerance), *Lock version* (records the file's checksum: a changed file is then an error until reviewed), and detection of CAD files changed on disk with a part-by-part change report. With an Onshape link (`cad=`), it can check, **read-only**, whether the Onshape document changed, propose Onshape's materials as Geant4 materials, and compare Onshape's part volumes with the imported geometry (see [docs/acc-format.md](docs/acc-format.md), "Onshape").
+- **GUI** — the open project's 3D view:
   - **Selection** works like a file explorer:
     - in the list, click selects, **Ctrl+click** adds or removes a part, **Shift+click** selects a range, and the **all** box selects everything (Ctrl+A);
     - in the view, **Shift+click** adds or removes a part, and **Ctrl+click** isolates the part (again, or Esc: everything back);
@@ -52,7 +60,7 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
     - **mate**, as in CAD, on the exact geometry: click a feature of the part to move, then the feature to put it against. A planar face, a cylinder or cone axis, or with **Shift** a circular edge or a vertex. Plane–plane is *flush* (with a gap; *flip* makes them aligned), axis–axis *concentric* (two circular edges also share their centre), point–point *coincident*, and a point on a plane or an axis. The part moves only as far as the mate requires, computed in double precision; a selected group moves together;
     - **add parts**: drag a box, tube, cone, sphere or virtual detector from the palette onto a face (it sits on the face) or into the view; you choose its material first (no silent vacuum). It is previewed until kept;
     - **Ctrl+D** duplicates parts, **Delete** removes them (CAD parts are excluded from the simulation instead);
-    - **drop a STEP, STL or GDML file** onto the view. It is saved into `imports/` next to the `.acc` file (never over a file) and becomes a new import or a new version of an existing one. For a new version, the part-by-part change report (moved, changed, added, removed) comes first;
+    - **drop a CAD file (STEP, IGES, BREP, STL, 3MF, OBJ, PLY) or a GDML file** onto the view. It is saved into `imports/` next to the `.acc` file (never over a file) and becomes a new import or a new version of an existing one. For a new version, the part-by-part change report (moved, changed, added, removed) comes first;
     - **resize** a primitive in its right-click menu (box size, tube and cone radii and length, sphere radii, angles; expressions allowed): shown at once, kept like every edit;
     - **Ctrl+Z** / **Ctrl+Shift+Z** undo and redo.
 
@@ -71,7 +79,6 @@ ACCELOTL_CAD_COMMAND="freecad {file}"                    # optional: "Open in CA
     - *Check geometry* lists every pair of overlapping volumes with its depth. Click one to isolate the pair, with the deepest point marked.
   - **Fields:** field maps and field regions are outlined in the view and listed in the panel. The *field* measure mode gives the field at a clicked or typed point and time, and *field along this line* plots it along any measured distance (copyable as CSV). The values come from the runner's own code.
 - **Code** — the `.acc` source with live checking. Changes made in the 3D view appear as **Before / After** sub-tabs with the changed lines in magenta, plus *Keep all / Review one by one / Discard all*. Nothing is written to the file before that.
-- **CAD** — every import's measured accuracy (deviation, volume difference, watertightness, and the CAD file's own tolerance). It also offers *Open in CAD*, *Pin this version*, detection of CAD files changed on disk with a part-by-part change report, and exports of the geometry as simulated (STEP or STL). With an Onshape link (`cad=`), it can check, **read-only**, whether the Onshape document changed, propose Onshape's materials as Geant4 materials, and compare Onshape's part volumes with the imported geometry (see [docs/acc-format.md](docs/acc-format.md), "Onshape").
 
 ## The runner
 
