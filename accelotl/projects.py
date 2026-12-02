@@ -258,7 +258,15 @@ def details(path):
     ex = os.path.join(base, "exports")
     exports = sorted(os.listdir(ex)) if os.path.isdir(ex) else []
     st = os.stat(path)
-    return {"path": path, "description": _leading_comments(text), "lines": text.count("\n") + 1, "size": st.st_size,
+    from . import switches
+    sw_fields, sw_beams = [], []
+    for s in switches.scan(text):
+        f = s["args"].get("file")
+        e = {"kind": s["kind"], "name": s["name"], "line": s["line"], "on": s["on"], "commented": s["commented"], "text": s["text"],
+             "file": f, "exists": (os.path.exists(os.path.join(base, f)) if f and "$" not in f else None),
+             "args": {k: v for k, v in s["args"].items() if k not in ("file", "enabled")}}
+        (sw_beams if s["kind"] == "beam" else sw_fields).append(e)
+    return {"switch_fields": sw_fields, "switch_beams": sw_beams,"path": path, "description": _leading_comments(text), "lines": text.count("\n") + 1, "size": st.st_size,
             "modified": st.st_mtime, "parts": count.get("part", 0), "detectors": count.get("virtualdetector", 0),
             "imports": imports, "materials": count.get("material", 0), "fields": count.get("fieldmap", 0) + count.get("field", 0),
             "beam": count.get("beam", 0) > 0, "triggers": count.get("trigger", 0), "run": run, "exports": exports[-5:],
@@ -293,14 +301,14 @@ def new_project(folder, name, text=None):
 
 
 def duplicate(path):
-    """a copy next to the original (so its CAD files resolve the same way): NAME-copy.acc, NAME-copy2.acc, ..."""
+    """a copy next to the original (so its CAD files, maps and beam files resolve the same way): NAME_1.acc, NAME_2.acc, ..."""
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise ProjectError(f"{path} does not exist")
     stem, d = os.path.splitext(os.path.basename(path))[0], os.path.dirname(path)
     k = 1
     while True:
-        new = os.path.join(d, f"{stem}-copy{'' if k == 1 else k}.acc")
+        new = os.path.join(d, f"{stem}_{k}.acc")
         if not os.path.exists(new):
             break
         k += 1
@@ -396,6 +404,68 @@ def set_world(path, material=None, size=None):
     text = re.sub(r"^world material=\S+$", w, text, count=1, flags=re.M)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+# ---- running GUI instances (one server per open project; a project open twice would have two writers)
+
+def _inst_dir():
+    return os.path.join(home(), "open")
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def register_instance(port, path, host="127.0.0.1"):
+    os.makedirs(_inst_dir(), exist_ok=True)
+    tmp = os.path.join(_inst_dir(), f".{port}.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"port": port, "pid": os.getpid(), "path": os.path.abspath(path), "host": host, "started": time.time()}, f)
+    os.replace(tmp, os.path.join(_inst_dir(), f"{port}.json"))
+
+
+def unregister_instance(port):
+    p = os.path.join(_inst_dir(), f"{port}.json")
+    try:
+        with open(p) as f:
+            if json.load(f).get("pid") == os.getpid():
+                os.remove(p)
+    except (OSError, ValueError):
+        pass
+
+
+def open_instances():
+    """the GUI instances running on this machine: [{"port", "pid", "path", "url"}] (stale entries removed)"""
+    out = []
+    try:
+        names = os.listdir(_inst_dir())
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        p = os.path.join(_inst_dir(), n)
+        try:
+            with open(p) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not _alive(int(d.get("pid", 0))):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            continue
+        host = d.get("host", "127.0.0.1")
+        d["url"] = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{d['port']}/"
+        out.append(d)
+    return sorted(out, key=lambda d: d["port"])
 
 
 def browse(path=None, exts=(".acc",)):

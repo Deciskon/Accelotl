@@ -3,8 +3,8 @@
 Rotation strings follow G4beamline: `X(a),Y(b),Z(c)` rotates the object by a about
 x, then by b about y, then by c about z, all about the fixed parent axes, so the
 matrix is R = Rz(c) Ry(b) Rx(a) (standard right-handed active rotations). This
-was verified on all 187 placements of the reference g4bl viewer (see
-reference/VIEWER_SPEC.md). A transform maps local to parent: p' = R p + t.
+was verified on the 187 placements of a G4beamline 3.08 model. A transform maps
+local to parent: p' = R p + t.
 """
 import math
 

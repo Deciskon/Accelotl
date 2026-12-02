@@ -3,7 +3,6 @@
 They check that Geant4 builds EXACTLY the model (rotations, positions, solid volumes, materials),
 that overlaps are found where they are planted, and that beam files are read as specified.
 """
-import json
 import math
 import os
 import sys

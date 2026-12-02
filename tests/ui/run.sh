@@ -26,7 +26,7 @@ export ACCELOTL_HOME="$work/home/.config/accelotl"
 mkdir -p "$work/home"; rm -f "$ACCELOTL_HOME/projects.json"       # a fresh project list
 env -u ACCELOTL_ONSHAPE_ACCESS_KEY -u ACCELOTL_ONSHAPE_SECRET_KEY HOME="$work/home" "$root/acc" gui "$work/t.acc" --no-browser --port "$port" > "$work/server.log" 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null' EXIT
+trap 'kill $server 2>/dev/null || true' EXIT     # the server may have stopped already (set -e would make that a failure)
 i=0; until curl -s -o /dev/null "http://127.0.0.1:$port/"; do i=$((i+1)); [ $i -gt 300 ] && { echo "server did not start"; cat "$work/server.log"; exit 1; }; sleep 1; done
 status=0
 # the projects test (last: it switches the server to other projects): a folder with two projects
@@ -35,6 +35,12 @@ rm -rf "$work/projects"
 mkdir -p "$work/projects/alpha" "$work/projects/beta"
 printf '# Alpha: two boxes for the projects test\nworld material=G4_Galactic\npart a1 box size=10,10,10 material=G4_Al\npart a2 box size=10,10,10 material=G4_Al position=0,0,20\n' > "$work/projects/alpha/alpha.acc"
 printf '# Beta\nworld material=G4_Galactic\npart b1 tubs rOut=5 length=10 material=G4_Cu\n' > "$work/projects/beta/beta.acc"
+mkdir -p "$work/projects/inputs"                             # a field map and two beam files to add to a project
+{ echo "Grid Output Min: [-50mm -50mm -50mm] Max: [50mm 50mm 50mm] Grid Size: [50mm 50mm 50mm]"
+  echo 'Vector data "Smooth(B_Vector)" # Field: tesla # Length: mm'
+  for x in -50 0 50; do for y in -50 0 50; do for z in -50 0 50; do echo "$x $y $z 0 0 0.1"; done; done; done; } > "$work/projects/inputs/map.fld"
+printf '#BLTrackFile\n0 0 -50 0 0 28 0 -13 1 1 0 1\n' > "$work/projects/inputs/b1.txt"
+printf '0 0 -40 0 0 28 0 -13 1 1 0 1\n' > "$work/projects/inputs/b2.txt"
 rm -rf "$work/g4src"; mkdir -p "$work/g4src/parts"           # a G4beamline input with a .tess file next to it
 printf 'v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n' > "$work/g4src/parts/tet.tess"
 printf 'physics QGSP_BERT\ntubs Pipe innerRadius=10 outerRadius=12 length=100 material=Al\ntessellatedsolid Tet file=parts/tet.tess material=Cu\nbox B width=1 height=1 length=1 material=Cu\nplace Pipe z=0\nplace Tet x=50 z=0\nplace B x=30 z=0\n' > "$work/g4src/model.g4bl"
@@ -44,6 +50,7 @@ for t in review_flow selection_measure edit_mode projects; do
     echo "== $t"; node "$here/$t.test.js" "http://127.0.0.1:$port" "$root/ui" < /dev/null || status=1
 done
 kill $server 2>/dev/null; wait $server 2>/dev/null || true
+pkill -f "[a]ccelotl gui $work/" 2>/dev/null || true             # instances the projects test opened in new tabs
 
 # the Geant4 panel (needs the runner: ./acc build): a small geometry with a planted 1 mm overlap
 if [ -n "$(ls "$root"/runner/build/*/accrun "$root"/runner/build/accrun 2>/dev/null)" ]; then

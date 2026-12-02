@@ -257,11 +257,14 @@ int main(int argc, char** argv) {
   G4PhysListFactory factory;
   factory.SetVerbose(0);
   const std::string listName = pkg["physics"]["list"].s("FTFP_BERT");
-  G4VModularPhysicsList* phys = factory.GetReferencePhysList(listName);
+  // checked first: for an unknown name GetReferencePhysList ends the program with a fatal G4Exception (Geant4 11.4)
+  G4VModularPhysicsList* phys = factory.IsReferencePhysList(listName) ? factory.GetReferencePhysList(listName) : nullptr;
   if (!phys) {
     std::cerr << "accrun: error: unknown physics list " << listName << "; available:";
     for (const auto& n : factory.AvailablePhysLists()) std::cerr << ' ' << n;
-    std::cerr << std::endl;
+    std::cerr << " (each optionally followed by an electromagnetic option:";
+    for (const auto& n : factory.AvailablePhysListsEM()) if (!n.empty()) std::cerr << ' ' << n;
+    std::cerr << ")" << std::endl;
     return 2;
   }
   phys->SetVerboseLevel(0);

@@ -582,7 +582,6 @@ def _poly_solid(points, faces):
 
 def _fix_solid(s):
     """orient a solid outward (a solid made from a shell can come out inside-out)"""
-    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
     from OCP.BRepLib import BRepLib
     try:
         BRepLib.OrientClosedSolid_s(s)

@@ -2148,7 +2148,7 @@
   // The list comes from the server (GET /api/projects): the .acc files in the folders the user added, plus every
   // project opened in the GUI. Pin, archive and trash are flags in Accelotl's own list; no file is moved or deleted.
   const PJ = { list: null, filter: "all", folder: null, search: "", sort: store("accelotl-pj-sort") || "modified",
-               open: new Set(), details: new Map(), imp: null, browse: null, dialog: null, sel: null };
+               open: new Set(), details: new Map(), imp: null, browse: null, dialog: null, sel: null, more: new Set(), sw: null, dup: null };
   // the two sidebars: drag their edges (double-click: the default width), kept per browser like the GUI panel
   for (const [id, cssVar, key, DEFAULT, sign] of [["pjSplitL", "--pnav-w", "accelotl-pnav-width", 210, 1], ["pjSplitR", "--pside-w", "accelotl-pside-width", 330, -1]]) {
     const sp = $(id), grid = sp.parentElement;
@@ -2209,7 +2209,7 @@
         const open = PJ.open.has(p.path);
         return `<tr class="prow${open ? " open" : ""}${p.missing ? " missing" : ""}${p.path === selPath() ? " sel" : ""}" data-path="${esc(p.path)}" aria-selected="${p.path === selPath()}">
           <td style="width:1%"><button class="star${p.pinned ? " on" : ""}" type="button" data-act="pin" title="${p.pinned ? "unpin" : "pin (favourite)"}" aria-label="pin">${p.pinned ? "★" : "☆"}</button></td>
-          <td><span class="pname" data-act="open" title="${p.active ? "show it in the GUI tab" : "open this project"}">${esc(p.name)}</span>${p.active ? '<span class="active-tag">Active</span>' : ""}${p.missing ? '<span class="tag">missing</span>' : ""}${p.archived && PJ.filter !== "archived" ? '<span class="tag">archived</span>' : ""}
+          <td><span class="pname" data-act="open" title="${p.active ? "show it in the GUI tab" : "open this project"}">${esc(p.name)}</span>${p.active ? '<span class="active-tag">Active</span>' : ""}${(p.open_in || []).length ? `<span class="tag" title="open in another tab: ${esc(p.open_in.map(o => o.url).join(", "))}">open in another tab</span>` : ""}${p.missing ? '<span class="tag">missing</span>' : ""}${p.archived && PJ.filter !== "archived" ? '<span class="tag">archived</span>' : ""}
             <div class="ptitle">${esc(p.title || "")}</div></td>
           <td><div class="pdir" title="${esc(p.dir)}">${esc(shownDir(p))}</div></td>
           <td class="when">${fmtWhen(p.modified)}</td><td class="when">${fmtWhen(p.opened)}</td>
@@ -2245,12 +2245,29 @@
     const run = d.run ? `${d.run.events ?? "?"} events · ${d.run.threads ?? "?"} thread${d.run.threads === 1 ? "" : "s"}${d.run.seconds !== undefined && d.run.seconds !== null ? " · " + d.run.seconds.toFixed(1) + " s" : ""} · ${fmtWhen(d.run.when)}
         <span class="v">${d.run.current ? "(from the current file)" : "(from an earlier version of the file)"}</span><br><code>${esc(d.run.dir)}</code>` : '<span class="v">not run yet</span>';
     const acts = p.trashed ? [["restore", "Restore"], ["forget", "Remove from the list"]] :
-      [["open", p.active ? "Show in the GUI" : "Open"], ["rename", "Rename…"], ["duplicate", "Duplicate"], ["archive", p.archived ? "Unarchive" : "Archive"], ["trash", "Move to trash"]];
+      [["open", p.active ? "Show in the GUI" : "Open"], ["open-new", "Open in a new tab"], ["rename", "Rename…"], ["duplicate", "Duplicate"], ["archive", p.archived ? "Unarchive" : "Archive"], ["trash", "Move to trash"]];
+    const argText = a => Object.entries(a).map(([k, v]) => `${k} ${v}`).join(" · ");
+    const multi = multiBeam(p, d);
+    const swRow = (s, beam) => `<label class="pswrow${s.on ? " on" : ""}" title="${esc(s.text)}">
+        <input type="${beam && !multi ? "radio" : "checkbox"}" ${beam && !multi ? `name="beam:${esc(p.path)}"` : ""} data-sw="${s.line}" ${beam && multi ? 'data-multi="1"' : ""} ${s.on ? "checked" : ""} ${p.trashed ? "disabled" : ""}>
+        ${s.name ? `<b>${esc(s.name)}</b>` : ""}${s.kind === "field" ? ' <span class="v">uniform</span>' : s.file ? ` <code>${esc(s.file)}</code>` : ' <span class="v">particle gun</span>'}${s.exists === false ? ' <span class="tag badtag">file missing</span>' : ""}
+        <span class="v">${esc(argText(s.args))}</span><span class="v pswline">line ${s.line}</span></label>`;
+    const more = PJ.more.has(p.path);
     return `${d.description.length ? `<p class="pdesc">${esc(d.description.join("\n"))}</p>` : ""}
-      <div class="pdgrid"><span>file</span><span><code>${esc(d.path)}</code> <button class="btn sm" type="button" data-act="copy">copy path</button></span>
+      <div class="psw">
+        <div class="pswh"><b>Fieldmaps</b><span class="v">tick to use · unticked ones are commented out (enabled=0)</span><button class="btn sm" data-act="add-field" type="button">+ add a fieldmap…</button></div>
+        ${d.switch_fields.map(x => swRow(x, false)).join("") || '<p class="v pswnone">none yet</p>'}
+        <div class="pswh"><b>Beam input</b><button class="btn sm pmulti" data-act="multibeam" type="button" aria-pressed="${multi}"
+            title="Multi-Beam Mode: several beam files (or guns) at once; every event comes from one of them, drawn with the shares on the bar below">Multi-Beam Mode</button>
+          <button class="btn sm" data-act="add-beam" type="button">+ add a beam file…</button></div>
+        ${d.switch_beams.map(x => swRow(x, true)).join("") || '<p class="v pswnone">none yet</p>'}
+        ${multi && d.switch_beams.some(b => b.on) ? mixSlider(d.switch_beams.filter(b => b.on)) : ""}
+      </div>
+      <button class="btn sm" type="button" data-act="more" aria-expanded="${more}">${more ? "Hide details ▴" : "Show details ▾"}</button>
+      ${more ? `<div class="pdgrid"><span>file</span><span><code>${esc(d.path)}</code> <button class="btn sm" type="button" data-act="copy">copy path</button></span>
         <span>contents</span><span>${parts}</span><span>CAD files</span><span>${imps}</span><span>last run</span><span>${run}</span>
         <span>exports</span><span>${d.nexports ? `${d.nexports} file${d.nexports === 1 ? "" : "s"} in exports/ (latest: <code>${esc(d.exports[d.exports.length - 1])}</code>)` : '<span class="v">none</span>'}</span>
-        <span>size</span><span>${d.lines} lines · ${fmtBytes(d.size)} · modified ${new Date(d.modified * 1000).toLocaleString()}</span></div>
+        <span>size</span><span>${d.lines} lines · ${fmtBytes(d.size)} · modified ${new Date(d.modified * 1000).toLocaleString()}</span></div>` : ""}
       <div class="actions">${acts.map(([a, t]) => `<button class="btn sm" type="button" data-act="${a}">${t}</button>`).join("")}</div>`;
   }
   async function toggleDetails(p) {
@@ -2266,6 +2283,10 @@
       catch (e) { toast(e.message, true); return null; }
     };
     if (act === "open") return openProject(p.path);
+    if (act === "open-new") return openInNewTab(p.path);
+    if (act === "more") { if (PJ.more.has(p.path)) PJ.more.delete(p.path); else PJ.more.add(p.path); renderProjects(); return; }
+    if (act === "add-field" || act === "add-beam") return addSwitch(p, act === "add-field" ? "fieldmap" : "beam");
+    if (act === "multibeam") return toggleMultiBeam(p);
     if (act === "details") return toggleDetails(p);
     if (act === "menu") return projectMenu(p, ev);
     if (act === "pin") return call({ action: "pin", value: !p.pinned });
@@ -2281,7 +2302,7 @@
     closeProjectMenu();
     const m = document.createElement("div"); m.className = "pmenu"; m.id = "pjMenu";
     const items = p.trashed ? [["restore", "Restore"], ["forget", "Remove from the list", "danger"]] :
-      [["open", p.active ? "Show in the GUI" : "Open"], ["rename", "Rename…"], ["duplicate", "Duplicate"], ["pin", p.pinned ? "Unpin" : "Pin"],
+      [["open", p.active ? "Show in the GUI" : "Open"], ["open-new", "Open in a new tab"], ["rename", "Rename…"], ["duplicate", "Duplicate"], ["pin", p.pinned ? "Unpin" : "Pin"],
        ["archive", p.archived ? "Unarchive" : "Archive"], ["copy", "Copy the path"], ["trash", "Move to trash", "danger"]].concat(
         !p.in_folder && !p.active ? [["forget", "Remove from the list"]] : []);
     m.innerHTML = items.map(([a, t, c]) => `<button type="button" data-act="${a}" class="${c || ""}">${t}</button>`).join("");
@@ -2339,21 +2360,238 @@
     if (f) f();
   });
   window.addEventListener("beforeunload", e => { if (!S.leaving && hasUnsaved()) { e.preventDefault(); e.returnValue = ""; } });
+  // a project can be open in several tabs, each its own instance of Accelotl; the SAME project twice would mean two
+  // writers on one file, so opening it again offers a duplicate (NAME_1.acc, NAME_2.acc, ...) instead
+  const projOf = path => PJ.list && PJ.list.projects.find(x => x.path === path);
   function openProject(path) {
     if (path === S.path) { setTab("sim"); return; }
+    const p = projOf(path);
+    if (p && (p.open_in || []).length) return askDuplicate(path, p.open_in, "here");
+    openHere(path);
+  }
+  function openHere(path) {
     confirmLeave(async () => {
       toast(`opening ${baseName(path)}… (a large CAD import takes a while the first time)`);
-      try { await api("/api/projects", { action: "open", path }); }
+      let r;
+      try { r = await api("/api/projects", { action: "open", path }); }
       catch (e) { toast(e.message, true); loadProjects(); return; }
+      if (r.already_open) { askDuplicate(path, r.already_open, "here"); return; }
       S.leaving = true;
       location.reload();
     });
   }
+  function openInNewTab(path) {
+    const p = projOf(path);
+    const where = ((p && p.open_in) || []).concat(path === S.path ? [{ port: null, url: null }] : []);
+    if (where.length) return askDuplicate(path, where, "tab");
+    spawnTab(path, window.open("", "_blank"));
+  }
+  async function spawnTab(path, tab) {
+    try {
+      const r = await api("/api/projects", { action: "open-new", path });
+      if (r.already_open) { if (tab) tab.close(); askDuplicate(path, r.already_open, "tab"); return; }
+      if (tab) tab.location.href = r.url; else window.open(r.url, "_blank");
+      toast(`${baseName(path)} opened in a new tab (${r.url})`);
+      setTimeout(loadProjects, 1500);
+    } catch (e) { if (tab) tab.close(); toast(e.message, true); }
+  }
+  function askDuplicate(path, where, mode) {
+    PJ.dup = { path, where, mode };
+    const here = where.some(w => !w.url);
+    $("dupTitle").textContent = `${baseName(path)} is already open` + (here ? " (in this tab)" : " in another tab");
+    $("dupText").textContent = "One project open twice would mean two editors on one file. Create a duplicate instead: " +
+      `${baseName(path).replace(/\.acc$/, "")}_1.acc (or the next free number), next to it, which you can then change independently` +
+      (mode === "tab" ? ", opened in a new tab." : ", opened here.");
+    $("dupShow").textContent = here ? "Show it" : "Go to that tab";
+    $("dupModal").hidden = false;
+    $("dupYes").focus();
+  }
+  $("dupCancel").addEventListener("click", () => { $("dupModal").hidden = true; PJ.dup = null; });
+  $("dupShow").addEventListener("click", () => {
+    const d = PJ.dup; $("dupModal").hidden = true; PJ.dup = null;
+    if (!d) return;
+    const other = d.where.find(w => w.url);
+    if (other) window.open(other.url, "_blank"); else setTab("sim");
+  });
+  $("dupYes").addEventListener("click", async () => {
+    const d = PJ.dup; $("dupModal").hidden = true; PJ.dup = null;
+    if (!d) return;
+    const tab = d.mode === "tab" ? window.open("", "_blank") : null;     // now, while it is a click (popup blockers)
+    let r;
+    try { r = await api("/api/projects", { action: "duplicate", path: d.path }); }
+    catch (e) { if (tab) tab.close(); toast(e.message, true); return; }
+    toast(`duplicated as ${baseName(r.path)}`);
+    await loadProjects();
+    if (d.mode === "tab") spawnTab(r.path, tab); else openHere(r.path);
+  });
+
+  // ---- fieldmaps and beam files: tick to use (written into the file at once), add new ones (used where they are)
+  $("pjTable").addEventListener("change", async e => {
+    const inp = e.target.closest("input[data-sw]"); if (!inp) return;
+    const tr = e.target.closest("tr[data-path]"), p = tr && projOf(tr.dataset.path), d = p && PJ.details.get(p.path);
+    if (!p || !d) return;
+    if (p.active && hasUnsaved()) { toast("save (Ctrl+S) or keep/discard your pending changes first: switching writes the file", true); renderProjects(); return; }
+    const line = +inp.dataset.sw, s = d.switch_fields.concat(d.switch_beams).find(x => x.line === line);
+    if (inp.dataset.multi) {                        // Multi-Beam Mode: the new beam gets an equal share, the others keep their ratios
+      const on = d.switch_beams.filter(b => b.on);
+      let lines = on.map(b => b.line), pct = sharesOf(on);
+      if (inp.checked && !lines.includes(line)) {
+        const share = 100 / (lines.length + 1);
+        pct = pct.map(x => x * (1 - share / 100)); lines.push(line); pct.push(share);
+      } else if (!inp.checked) {
+        const i = lines.indexOf(line); lines.splice(i, 1); pct.splice(i, 1);
+        const sum = pct.reduce((a, b) => a + b, 0);
+        pct = pct.map(x => sum > 0 ? x * 100 / sum : 100 / pct.length);
+      }
+      return writeMix(p, lines, pct);
+    }
+    try {
+      const r = await api("/api/projects", { action: "switch", path: p.path, line, on: inp.checked, seen: s && s.text });
+      PJ.details.set(p.path, r.details);
+      renderProjects();
+      if (p.active) await reload();
+      toast(`${s && (s.name || s.file) || "line " + line}: ${inp.checked ? "on" : "off (commented out)"}`);
+    } catch (err) { toast(err.message, true); PJ.details.delete(p.path); toggleDetails(p); toggleDetails(p); }
+  });
+  // ---- Multi-Beam Mode: shares of the beams switched on (percent=), a bar with a handle between neighbours
+  const MIX_MIN = 0.1, MIX_COLORS = ["#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2", "#b279a2", "#eeca3b", "#9d755d"];
+  function multiBeam(p, d) {
+    return d.switch_beams.filter(b => b.on).length > 1 || store("accelotl-multibeam:" + p.path) === "1";
+  }
+  function sharesOf(on) {
+    const v = on.map(b => parseFloat(b.args.percent));
+    if (v.some(x => !(x > 0))) return on.map(() => 100 / on.length);
+    const sum = v.reduce((a, b) => a + b, 0);
+    return v.map(x => x * 100 / sum);
+  }
+  function rounded(pct) {                         // 2 decimals, adding up to exactly 100
+    const r = pct.map(x => Math.round(x * 100) / 100);
+    if (r.length) r[r.length - 1] = Math.round((100 - r.slice(0, -1).reduce((a, b) => a + b, 0)) * 100) / 100;
+    return r;
+  }
+  const pctText = x => (Math.round(x * 100) / 100).toFixed(2).replace(/\.?0+$/, "") + " %";
+  function mixSlider(on) {
+    const pct = sharesOf(on);
+    let cum = 0;
+    const segs = pct.map((x, i) => { const left = cum; cum += x; return { left, x, b: on[i] }; });
+    const label = b => baseName(b.file || ("gun " + (b.args.particle || "")));
+    return `<div class="pmix" data-lines="${on.map(b => b.line).join(",")}" data-pct="${pct.join(",")}">
+      <div class="pmixbar">${segs.map((s, i) => `<div class="pmixseg" data-i="${i}" style="left:${s.left}%;width:${s.x}%;background:${MIX_COLORS[i % MIX_COLORS.length]}" title="${esc(label(s.b))}"><span>${esc(label(s.b))}</span></div>`).join("")}
+        ${segs.slice(1).map((s, i) => `<div class="pmixtack" data-i="${i}" style="left:${s.left}%" role="slider" aria-label="share between ${esc(label(segs[i].b))} and ${esc(label(s.b))}" title="drag: the share of the beams on either side"></div>`).join("")}</div>
+      <div class="pmixlabels">${segs.map((s, i) => `<span class="pmixpct" data-i="${i}" style="left:${s.left + s.x / 2}%" title="click to type the share of ${esc(label(s.b))}">${pctText(s.x)}</span>`).join("")}</div>
+      <p class="v pmixnote">Every event comes from one of these, drawn with these probabilities (the run seed decides: reproducible). Results: beam_mixture.csv says where each event came from.</p></div>`;
+  }
+  async function writeMix(p, lines, pct) {
+    const d = PJ.details.get(p.path); if (!d) return;
+    if (p.active && hasUnsaved()) { toast("save (Ctrl+S) or keep/discard your pending changes first: this writes the file", true); renderProjects(); return; }
+    const r = rounded(pct);
+    const beams = d.switch_beams.map(b => { const i = lines.indexOf(b.line); return { line: b.line, on: i >= 0, percent: i >= 0 && lines.length > 1 ? r[i] : (i >= 0 ? 100 : null) }; });
+    const seen = Object.fromEntries(d.switch_beams.map(b => [b.line, b.text]));
+    try {
+      const res = await api("/api/projects", { action: "beam-mix", path: p.path, beams, seen });
+      PJ.details.set(p.path, res.details); renderProjects();
+      if (p.active) await reload();
+    } catch (e) { toast(e.message, true); PJ.details.delete(p.path); toggleDetails(p); toggleDetails(p); }
+  }
+  function toggleMultiBeam(p) {
+    const d = PJ.details.get(p.path); if (!d) return;
+    const on = d.switch_beams.filter(b => b.on), multi = multiBeam(p, d);
+    store("accelotl-multibeam:" + p.path, multi ? "0" : "1");
+    if (multi && on.length > 1) {                // back to one beam: the one with the largest share stays on
+      const pct = sharesOf(on), k = pct.indexOf(Math.max(...pct));
+      toast(`Multi-Beam Mode off: ${baseName(on[k].file || "the gun")} stays on, the others are switched off`);
+      return writeMix(p, [on[k].line], [100]);
+    }
+    renderProjects();
+  }
+  let mixDrag = null;
+  $("pjTable").addEventListener("pointerdown", e => {
+    const t = e.target.closest(".pmixtack"); if (!t) return;
+    e.preventDefault();
+    const box = t.closest(".pmix"), tr = t.closest("tr[data-path]");
+    mixDrag = { p: projOf(tr.dataset.path), box, i: +t.dataset.i, rect: box.querySelector(".pmixbar").getBoundingClientRect(),
+                lines: box.dataset.lines.split(",").map(Number), pct: box.dataset.pct.split(",").map(Number), moved: false };
+    if (t.setPointerCapture) try { t.setPointerCapture(e.pointerId); } catch (err) { /* jsdom */ }
+    document.body.classList.add("resizing");
+  });
+  document.addEventListener("pointermove", e => {
+    if (!mixDrag) return;
+    const m = mixDrag, i = m.i, start = m.pct.slice(0, i).reduce((a, b) => a + b, 0), pair = m.pct[i] + m.pct[i + 1];
+    const x = (e.clientX - m.rect.left) / m.rect.width * 100;
+    const c = Math.max(start + MIX_MIN, Math.min(start + pair - MIX_MIN, x));
+    m.pct[i] = c - start; m.pct[i + 1] = pair - m.pct[i]; m.moved = true;
+    let cum = 0;
+    m.pct.forEach((v, k) => {
+      const seg = m.box.querySelector(`.pmixseg[data-i="${k}"]`), lab = m.box.querySelector(`.pmixpct[data-i="${k}"]`), tack = m.box.querySelector(`.pmixtack[data-i="${k - 1}"]`);
+      if (seg) { seg.style.left = cum + "%"; seg.style.width = v + "%"; }
+      if (lab) { lab.style.left = (cum + v / 2) + "%"; lab.textContent = pctText(v); }
+      if (tack) tack.style.left = cum + "%";
+      cum += v;
+    });
+  });
+  document.addEventListener("pointerup", () => {
+    if (!mixDrag) return;
+    const m = mixDrag; mixDrag = null; document.body.classList.remove("resizing");
+    if (m.moved) writeMix(m.p, m.lines, m.pct);
+  });
+  $("pjTable").addEventListener("click", e => {          // a share: click it and type
+    const lab = e.target.closest(".pmixpct"); if (!lab || lab.querySelector("input")) return;
+    const box = lab.closest(".pmix"), tr = lab.closest("tr[data-path]"), p = projOf(tr.dataset.path), i = +lab.dataset.i;
+    const lines = box.dataset.lines.split(",").map(Number), pct = box.dataset.pct.split(",").map(Number);
+    lab.innerHTML = `<input class="pmixin" type="text" value="${(Math.round(pct[i] * 100) / 100)}" aria-label="share in percent">`;
+    const inp = lab.querySelector("input");
+    inp.focus(); inp.select();
+    let done = false;
+    const commit = () => {
+      if (done) return; done = true;
+      const v = parseFloat(inp.value.replace(",", ".").replace("%", ""));
+      if (!(v > 0) || (lines.length > 1 && v >= 100)) { toast("a share between 0 and 100 %", true); renderProjects(); return; }
+      const nv = Math.max(MIX_MIN, Math.min(100 - MIX_MIN * (lines.length - 1), v));
+      const rest = pct.reduce((a, b, k) => a + (k === i ? 0 : b), 0);
+      const out = pct.map((x, k) => k === i ? nv : (rest > 0 ? x * (100 - nv) / rest : (100 - nv) / (lines.length - 1)));
+      writeMix(p, lines, out);
+    };
+    inp.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); commit(); } else if (ev.key === "Escape") { done = true; renderProjects(); } });
+    inp.addEventListener("blur", commit);
+  });
+  function addSwitch(p, kind) {
+    if (p.active && hasUnsaved()) { toast("save (Ctrl+S) or keep/discard your pending changes first: adding writes the file", true); return; }
+    openBrowser("file", kind === "fieldmap" ? "add a fieldmap (used where it is)" : "add a beam input file (used where it is)", "Choose", p.dir, file => {
+      PJ.sw = { p, kind, file };
+      $("swTitle").textContent = kind === "fieldmap" ? `add a fieldmap to ${p.name}` : `add a beam input file to ${p.name}`;
+      $("swFile").textContent = file;
+      $("swFieldRows").hidden = kind !== "fieldmap"; $("swBeamRows").hidden = kind !== "beam";
+      $("swName").value = baseName(file).replace(/\.[^.]+$/, "").replace(/\W+/g, "_").replace(/^_+|_+$/g, "");
+      for (const id of ["swScale", "swScale2", "swPos", "swRot", "swFirst", "swLast"]) $(id).value = "";
+      $("swInterp").value = "";
+      $("swNote").textContent = kind === "beam" ? "It is switched on, and the beam in use now is switched off (commented out): only one beam at a time." :
+        "It is switched on. The file stays where it is: the .acc file refers to it by its path.";
+      $("swModal").hidden = false;
+    }, ["*"]);
+  }
+  $("swCancel").addEventListener("click", () => { $("swModal").hidden = true; PJ.sw = null; });
+  $("swOk").addEventListener("click", async () => {
+    const w = PJ.sw; if (!w) return;
+    const body = { action: "add", path: w.p.path, kind: w.kind, file: w.file, position: $("swPos").value.trim(), rotation: $("swRot").value.trim() };
+    if (w.kind === "fieldmap") Object.assign(body, { name: $("swName").value.trim(), scale: $("swScale").value.trim(), interpolation: $("swInterp").value });
+    else Object.assign(body, { first: $("swFirst").value.trim(), last: $("swLast").value.trim(), scale: $("swScale2").value.trim() });
+    try {
+      const r = await api("/api/projects", body);
+      $("swModal").hidden = true; PJ.sw = null;
+      PJ.details.set(w.p.path, r.details); PJ.open.add(w.p.path);
+      renderProjects();
+      if (w.p.active) await reload();
+      toast(`added on line ${r.line} and switched on`);
+    } catch (e) { toast(e.message, true); }
+  });
 
   // ---- folders: the chooser (a small file browser on the server's file system)
   async function browseTo(dir) {
+    const b = PJ.browse; if (!b) return;
+    const seq = b.seq = (b.seq || 0) + 1;
     let r;
-    try { r = await api("/api/projects", { action: "browse", dir, exts: PJ.browse.exts }); } catch (e) { toast(e.message, true); return; }
+    try { r = await api("/api/projects", { action: "browse", dir, exts: b.exts }); } catch (e) { toast(e.message, true); return; }
+    if (PJ.browse !== b || b.seq !== seq) return;          // closed meanwhile, or a newer listing was asked for
     PJ.browse.dir = r.path; PJ.browse.sel = null; PJ.browse.parent = r.parent;
     $("browsePath").value = r.path;
     const files = PJ.browse.mode === "file" ? r.acc : [];
@@ -2361,10 +2599,11 @@
       (PJ.browse.mode === "folder" && r.acc.length ? `<div class="none">${r.acc.length} .acc file${r.acc.length === 1 ? "" : "s"} here</div>` : "") +
       files.map(f => `<div class="acc" data-file="${esc(f)}">${esc(f)}</div>`).join("") ||
       `<div class="none">${PJ.browse.mode === "file" ? `no folders or ${PJ.browse.exts.join(" ")} files here` : "no subfolders"}</div>`;
-    $("browseOk").disabled = PJ.browse.mode === "file";
+    $("browseOk").disabled = PJ.browse.mode === "file" && !PJ.browse.sel;
   }
   function openBrowser(mode, title, ok, start, then, exts) {
     PJ.browse = { mode, then, dir: null, sel: null, exts: exts || [".acc"] };
+    $("browseList").innerHTML = ""; $("browsePath").value = ""; $("browseOk").disabled = mode === "file";
     $("browseTitle").textContent = title; $("browseOk").textContent = ok;
     $("browseModal").hidden = false;
     browseTo(start || (S.path ? S.path.split("/").slice(0, -2).join("/") || "/" : null));
@@ -2559,6 +2798,8 @@
       if (!$("ctx").hidden) { closeCtx(); return; }
       if ($("pjMenu")) { closeProjectMenu(); return; }
       if (!$("browseModal").hidden) { $("browseCancel").click(); return; }
+      if (!$("swModal").hidden) { $("swCancel").click(); return; }
+      if (!$("dupModal").hidden) { $("dupCancel").click(); return; }
       if (!$("newModal").hidden) { $("newCancel").click(); return; }
       if (!$("unsavedModal").hidden) { $("unsavedCancel").click(); return; }
       if (!$("reviewModal").hidden) { $("reviewModal").hidden = true; S.review = null; return; }

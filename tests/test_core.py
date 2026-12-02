@@ -188,5 +188,48 @@ class CompileAndEdit(unittest.TestCase):
         self.assertEqual(p.transform.t, (1.25, -2.0, 3.0))
 
 
+
+class Parameters(unittest.TestCase):
+    """$name works in every value: numbers, and names (materials, particles, modes, units, lists, ...)"""
+
+    def test_names(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "t.obj"), "w") as f:              # a tetrahedron, 1/6 cm^3 with units=cm
+            f.write("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n")
+        text = """param wm=G4_AIR mat=G4_Cu sens=edep p=e- list=QGSP_BIC_EMZ fmt=csv st=gas el=He
+param u=cm mo=mesh nm=tet stp=rk4 sp=mu- L=cm hex="#ff8800"
+world material=$wm
+material Gas density=0.0002 elements=${el}:1 state=$st
+material Mix density=8.5 fractions=$mat:0.9,G4_Al:0.1
+part a box size=$L,$L,$L material=$mat sensitive=$sens color=$hex
+part b box size=10,10,10 material=Gas position=0,0,50
+import t.obj name=$nm units=$u mode=$mo material=G4_Al position=0,0,100
+  override $nm material=Mix sensitive=$sens
+beam particle=$p energy=10 position=0,0,-100
+spin edm=1e-19 particle=$sp
+tracking stepper=$stp
+physics $list
+output format=$fmt
+"""
+        m = compiler.compile_text(text, os.path.join(d, "m.acc"))
+        self.assertEqual([x.message for x in m.diagnostics if x.severity == "error"], [])
+        pl = {p.id: p for p in m.placements}
+        self.assertEqual((m.world["material"], pl["a"].material, pl["a"].sensitive), ("G4_AIR", "G4_Cu", "edep"))
+        self.assertEqual(m.solids[pl["a"].solid]["width"], 10.0)            # L=cm stays "cm", 10 mm as a number
+        self.assertAlmostEqual(pl["a"].color[0], 1.0)
+        self.assertEqual((m.materials["Gas"]["state"], m.materials["Gas"]["elements"][0][0]), ("gas", "He"))
+        self.assertEqual(m.materials["Mix"]["fractions"][0][0], "G4_Cu")
+        self.assertEqual((pl["tet"].material, pl["tet"].sensitive, pl["tet"].rep["mode"]), ("Mix", "edep", "mesh"))
+        self.assertAlmostEqual(pl["tet"].rep["mesh_volume"], 1000 / 6, delta=1e-9)
+        self.assertEqual(m.beams[0]["particle"], "e-")
+        self.assertEqual((m.spin["particle"], m.tracking["stepper"]), ("mu-", "rk4"))
+        self.assertEqual((m.physics["list"], m.output["format"]), ("QGSP_BIC_EMZ", "csv"))
+
+    def test_bare_names_stay_text(self):
+        self.assertEqual(expr.evaluate_param("cm", {}), "cm")
+        self.assertEqual(expr.evaluate_param("2*cm", {}), "20")
+        self.assertEqual(expr.evaluate_param("$u", {"u": "m"}), "m")
+        self.assertEqual(expr.evaluate("$L*2", {"L": "cm"}), 20.0)
+
 if __name__ == "__main__":
     unittest.main()

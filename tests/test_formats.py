@@ -2,7 +2,6 @@
 Each is exported and imported again; the readers are also checked on files written by hand (groups, polygons,
 negative indices, binary byte orders, units, components, instancing, colours, scaled items) and on an IGES file
 with surfaces only (sewn into solids)."""
-import io
 import math
 import os
 import shutil
@@ -172,7 +171,7 @@ f -3 -2 -1
         self.assertTrue(any("scaling" in w for w in warns))
 
     def test_units_for_files_without_one(self):
-        p = write(os.path.join(self.d, "a.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n")
+        write(os.path.join(self.d, "a.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n")
         m, errs, _ = self.compile("u", "import a.obj name=o material=G4_Al units=cm")
         self.assertEqual(errs, [])
         self.assertAlmostEqual(m.placements[0].rep["mesh_volume"], 1000 / 6, delta=1e-9)

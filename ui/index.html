@@ -4,12 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Accelotl</title>
+<link rel="icon" type="image/png" href="/ui/favicon.png">
 <link rel="stylesheet" href="/ui/app.css">
 </head>
 <body>
 <div class="app" id="app">
   <header class="top">
-    <div class="brand">Accelotl</div>
+    <div class="brand"><img class="logo" src="/ui/logo.png" alt="" width="68" height="32">Accelotl</div>
     <div class="file" id="filePath"></div>
     <nav class="tabs" role="tablist" aria-label="views">
       <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects<span class="dot" id="projDot" hidden></span></button>
@@ -346,6 +347,34 @@
     <div class="field" style="margin-top:6px"><span>folder</span><select id="newFolder"></select></div>
     <p class="v" id="newWhere"></p>
     <div class="row"><button class="btn" id="newCancel" type="button">Cancel</button><button class="btn primary" id="newOk" type="button">Create</button></div>
+  </div>
+</div>
+<div class="modal" id="swModal" hidden role="dialog" aria-modal="true" aria-labelledby="swTitle">
+  <div class="box" style="width:min(540px, 94vw)">
+    <div class="eyebrow" id="swTitle"></div>
+    <div class="v" id="swFile" style="word-break:break-all;margin:4px 0 10px;font-family:var(--mono);font-size:12px"></div>
+    <div id="swFieldRows">
+      <div class="field" style="margin-top:5px"><span>name</span><input type="text" id="swName" spellcheck="false"></div>
+      <div class="field" style="margin-top:5px"><span>scale</span><input type="text" id="swScale" placeholder="1" spellcheck="false"></div>
+      <div class="field" style="margin-top:5px"><span>interpolation</span><select id="swInterp"><option value="">spline (the default)</option><option value="centripetal">centripetal</option><option value="linear">linear</option></select></div>
+    </div>
+    <div class="field" style="margin-top:5px"><span>position</span><input type="text" id="swPos" placeholder="0,0,0 (mm; empty: none)" spellcheck="false"></div>
+    <div class="field" style="margin-top:5px"><span>rotation</span><input type="text" id="swRot" placeholder="e.g. Y(-42.317)  (empty: none)" spellcheck="false"></div>
+    <div id="swBeamRows">
+      <div class="field" style="margin-top:5px"><span>first EventID</span><input type="text" id="swFirst" placeholder="(all)" spellcheck="false"></div>
+      <div class="field" style="margin-top:5px"><span>last EventID</span><input type="text" id="swLast" placeholder="(all)" spellcheck="false"></div>
+      <div class="field" style="margin-top:5px"><span>momentum scale</span><input type="text" id="swScale2" placeholder="1" spellcheck="false"></div>
+    </div>
+    <p class="v" id="swNote" style="margin-top:10px"></p>
+    <div class="row"><button class="btn" id="swCancel" type="button">Cancel</button><button class="btn primary" id="swOk" type="button">Add and switch on</button></div>
+  </div>
+</div>
+<div class="modal" id="dupModal" hidden role="dialog" aria-modal="true" aria-labelledby="dupTitle">
+  <div class="box" style="width:min(540px, 94vw)">
+    <div class="eyebrow">already open</div>
+    <div class="label" id="dupTitle"></div>
+    <p class="v" id="dupText"></p>
+    <div class="row"><button class="btn" id="dupCancel" type="button">Cancel</button><button class="btn" id="dupShow" type="button">Show it</button><button class="btn primary" id="dupYes" type="button">Create a duplicate</button></div>
   </div>
 </div>
 <div class="modal" id="browseModal" hidden role="dialog" aria-modal="true" aria-labelledby="browseTitle">

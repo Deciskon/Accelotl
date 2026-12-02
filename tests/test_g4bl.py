@@ -214,7 +214,7 @@ class RoundTrip(Base):
     def props(self, m, p):
         from OCP.GProp import GProp_GProps
         from OCP.BRepGProp import BRepGProp
-        from accelotl import exports, gdml
+        from accelotl import gdml
         s = m.solids[p.solid]
         sh = gdml.shape(s["_g4"] if "_g4" in s else g4bl._acc_node(s))
         g = GProp_GProps()

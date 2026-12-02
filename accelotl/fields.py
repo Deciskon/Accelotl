@@ -54,7 +54,6 @@ def read_header(path):
         dim = 2 if radial else 3
         if not (len(lo) == len(hi) == len(step) == dim):
             raise FieldMapError(f"{os.path.basename(f)}: the grid line needs {dim} values per bracket" + ("" if radial else " (2D needs 'Radial: True')"))
-        T = Transform()
         m = re.search(r"Rotation:\s*x\s+(\S+)\s+y\s+(\S+)\s+z\s+(\S+)\s*(deg|rad)?", l2)
         R = I3
         if m:

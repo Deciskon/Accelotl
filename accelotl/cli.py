@@ -28,9 +28,10 @@ def main(argv=None):
     g.add_argument("--port", type=int, default=8765)
     g.add_argument("--host", default="127.0.0.1", help="interface to listen on (default: this machine only)")
     g.add_argument("--no-browser", action="store_true")
+    g.add_argument("--idle-exit", type=float, metavar="SECONDS", help=argparse.SUPPRESS)   # instances started by the GUI
     x = sub.add_parser("example", help="write a demo project (synthetic CAD assembly + .acc) into DIR")
     x.add_argument("dir")
-    b = sub.add_parser("build", help="set everything up: the Python environment (./acc does it), Geant4 (found), the runner")
+    sub.add_parser("build", help="set everything up: the Python environment (./acc does it), Geant4 (found), the runner")
     r = sub.add_parser("run", help="simulate a .acc file with Geant4 (accrun)")
     r.add_argument("file"); r.add_argument("params", nargs="*")
     r.add_argument("--events", type=int, help="override run events=")
@@ -72,7 +73,7 @@ def main(argv=None):
                 print("acc gui: no project opened yet; start with a file: acc gui path/to/model.acc (or acc example DIR)")
                 return 2
             print(f"accelotl: opening the project opened last, {f}")
-        serve(f, a.host, a.port, _params(a.params), not a.no_browser)
+        serve(f, a.host, a.port, _params(a.params), not a.no_browser, idle_exit=a.idle_exit)
         return 0
 
     if a.cmd == "convert":
@@ -130,9 +131,7 @@ def main(argv=None):
                 print(f"{a.file}:{d.line}:{d.col}: error: {d.message}")
         if a.event is not None and (a.check or a.event_offset):
             sys.exit("--event re-simulates one event: not with --check or --event-offset")
-        pkg, out = package.write_package(m, path, text, need_beam=not a.check)
-        if a.output:
-            out = os.path.abspath(a.output)
+        out = os.path.abspath(a.output) if a.output else package.output_dir(m, path)
         seed, dest = a.seed, (out if a.output else None)
         if a.event is not None:
             try:
@@ -144,6 +143,12 @@ def main(argv=None):
             if md.get("source_sha256") and md["source_sha256"] != hashlib.sha256(text.encode()).hexdigest():
                 print("WARNING: the .acc file changed since that run: the replay simulates the CURRENT model")
             seed = a.seed if a.seed is not None else run_seed
+        # Multi-Beam Mode draws the events of the run (all of them up to this job's last one, or up to the replayed one)
+        need = a.event if a.event is not None else ((a.events if a.events is not None else (m.run or {}).get("events", 1000)) + a.event_offset)
+        pkg, _ = package.write_package(m, path, text, need_beam=not a.check, events=need, seed=seed)
+        if len(m.beams) > 1 and not a.check:
+            mix = package.copy_mixture_map(pkg, dest or out)
+            print(f"Multi-Beam Mode: {len(m.beams)} beams; the source of every event: {mix}")
         if dest:
             os.makedirs(dest, exist_ok=True)
         cmd = runner.command(pkg, a.events, a.threads, a.overlaps or (1000 if a.check else 0), a.overlap_tol, a.dump, a.gdml, a.check, seed,

@@ -90,8 +90,11 @@ def output_dir(model, acc_path):
     return os.path.normpath(os.path.join(base, d))
 
 
-def write_package(model, acc_path, text, need_beam=True):
-    """-> (package_dir, output_dir). Refuses models with errors (a geometry check needs no beam)."""
+def write_package(model, acc_path, text, need_beam=True, events=None, seed=None):
+    """-> (package_dir, output_dir). Refuses models with errors (a geometry check needs no beam).
+    Multi-Beam Mode (several beams switched on): `events` events are drawn (with `seed`; a random one is chosen and
+    written into the package when there is none) into <package>/beam_mixture.txt, which the runner reads as its beam;
+    <package>/beam_mixture.csv says where each event came from (copy_mixture_map puts it next to the results)."""
     errs = [d for d in model.diagnostics if d.severity == "error"]
     if errs:
         raise ValueError(f"{len(errs)} error(s) in the .acc file, first: line {errs[0].line}: {errs[0].message}")
@@ -138,6 +141,26 @@ def write_package(model, acc_path, text, need_beam=True):
             vindex[p.id] = len(volumes)
             volumes.append(v)
     b = model.beams[0] if model.beams else {"type": "none"}
+    mixture = None
+    for f in ("beam_mixture.txt", "beam_mixture.csv"):         # never a mixture of an earlier run
+        if os.path.exists(os.path.join(pkg, f)):
+            os.remove(os.path.join(pkg, f))
+    run = dict(events=1000, threads=1, tracks=20, seed=None)
+    run.update({k: v for k, v in (model.run or {}).items() if k != "line"})
+    if len(model.beams) > 1:
+        if not need_beam:
+            b = {"type": "none"}                      # a geometry check: no beam needed
+        else:
+            from . import beammix
+            if seed is None:
+                seed = run["seed"] if run.get("seed") is not None else int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
+            run["seed"] = seed                        # the mixture and the per-event seeds come from the same seed
+            n = int(events if events is not None else run["events"])
+            mixture = beammix.write(model.beams, n, seed, os.path.join(pkg, "beam_mixture.txt"), os.path.join(pkg, "beam_mixture.csv"))
+            if mixture["events"] == 0:
+                raise ValueError("Multi-Beam Mode: no events (a source file without particles?)")
+            b = {"type": "file", "path": os.path.join(pkg, "beam_mixture.txt"), "file": "beam_mixture.txt", "scale": 1.0,
+                 "placement": None, "polarization": None}
     if b["type"] == "none":
         beam = None
     elif b["type"] == "file":
@@ -146,20 +169,23 @@ def write_package(model, acc_path, text, need_beam=True):
             beam["first"] = b["first"]
         if b.get("last") is not None:
             beam["last"] = b["last"]
-        if not b["placement"].is_identity(0):       # the file's frame -> global (positions, momenta, spins)
+        if b["placement"] is not None and not b["placement"].is_identity(0):  # the file's frame -> global (positions, momenta, spins)
             beam.update(rotation=list(b["placement"].R), position=list(b["placement"].t))
     else:
         beam = {"type": "gun", "particle": b["particle"], "position": b["position"], "direction": b["direction"]}
         beam["momentum" if b.get("momentum") is not None else "energy"] = b["momentum"] if b.get("momentum") is not None else b["energy"]
-    run = dict(events=1000, threads=1, tracks=20, seed=None)
-    run.update({k: v for k, v in (model.run or {}).items() if k != "line"})
     if run["seed"] is None:
         del run["seed"]
+    if mixture:
+        beam["mixture"] = {"events": mixture["events"], "counts": mixture["counts"], "sources": mixture["labels"],
+                           "percent": [x["percent"] for x in model.beams]}
+        if mixture["exhausted"] is not None:
+            beam["mixture"]["exhausted"] = mixture["labels"][mixture["exhausted"]]
     physics = {"list": (model.physics or {}).get("list", "FTFP_BERT")}
     if (model.physics or {}).get("stepmax"):
         physics["stepmax"] = model.physics["stepmax"]
     o = model.output or {}
-    if beam is not None and b.get("polarization"):
+    if beam is not None and b.get("polarization") and not mixture:
         # for a beam file, polarization= is in the file's frame (like the spin columns) and placed with it
         beam["polarization"] = list(mvec(b["placement"].R, b["polarization"])) if b["type"] == "file" else b["polarization"]
     doc = {
@@ -180,3 +206,14 @@ def write_package(model, acc_path, text, need_beam=True):
     with open(os.path.join(pkg, "geometry.json"), "w") as f:
         json.dump(doc, f, indent=1)
     return pkg, out
+
+
+def copy_mixture_map(pkg, results_dir):
+    """Multi-Beam Mode: beam_mixture.csv (the source of every EventID) next to the results"""
+    src = os.path.join(pkg, "beam_mixture.csv")
+    if os.path.exists(src) and results_dir:
+        import shutil
+        os.makedirs(results_dir, exist_ok=True)
+        shutil.copyfile(src, os.path.join(results_dir, "beam_mixture.csv"))
+        return os.path.join(results_dir, "beam_mixture.csv")
+    return None

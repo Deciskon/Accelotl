@@ -167,8 +167,12 @@ def rotation_ops(text, params):
 
 
 def evaluate_param(text, params):
-    """A parameter's stored text: the number if it evaluates, else the substituted string."""
+    """A parameter's stored text: the number if it evaluates, else the substituted string. A bare name stays text even
+    if it is also a constant (`param u=cm`, `param p=e`), so it works as a name (units=$u); in a number it still
+    evaluates where it is used (length=$L with L=cm is 10)."""
     s = substitute(text, params)
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s.strip()):
+        return s.strip()
     try:
         return fmt(evaluate(s, {}))
     except ExprError:

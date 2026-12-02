@@ -19,12 +19,11 @@ Operations (from the GUI, JSON):
 Each may carry "label" (a description for the review list).
 """
 import difflib
-import math
 import re
 
 from . import cad, expr, syntax
 from .expr import fmt
-from .geom import I3, Transform, mmul, mT, mvec, rotation_string
+from .geom import Transform, mmul, mT, mvec, rotation_string
 
 
 class EditError(ValueError):

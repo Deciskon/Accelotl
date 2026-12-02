@@ -133,5 +133,46 @@ class Launcher(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class Messages(unittest.TestCase):
+    """mistakes a newcomer makes get a message, not a traceback or a core dump"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.env = mock.patch.dict(os.environ, {"ACCELOTL_HOME": os.path.join(self.d, "home")})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_busy_port(self):
+        import socket
+        acc = os.path.join(self.d, "m.acc")
+        with open(acc, "w") as f:
+            f.write("world material=G4_Galactic\npart b box size=1,1,1 material=G4_Al\n")
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            so.listen(1)
+            port = so.getsockname()[1]
+            with self.assertRaises(SystemExit) as cm:
+                server.serve(acc, port=port, open_browser_=False)
+        self.assertIn(f"port {port} is in use", str(cm.exception.code))
+        self.assertIn("--port", str(cm.exception.code))
+
+    @unittest.skipUnless(runner.accrun_path(), "the runner is not built (./acc build)")
+    def test_unknown_physics_list(self):
+        acc = os.path.join(self.d, "p.acc")
+        with open(acc, "w") as f:
+            f.write("world material=G4_Galactic\npart b box size=10,10,10 material=G4_Al\n"
+                    "beam particle=mu+ momentum=28\nphysics FTFP_BERTT\nrun events=1\n")
+        p = subprocess.run([os.path.join(ROOT, "acc"), "run", acc], capture_output=True, text=True, timeout=300)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("unknown physics list FTFP_BERTT", out)
+        self.assertIn("QGSP_BIC", out)                  # the valid names are listed
+        self.assertIn("_EMZ", out)
+        self.assertNotIn("core dump", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ const fs = require("fs"), path = require("path");
 const BASE = process.argv[2], UI = process.argv[3];
 const WORK = path.join(path.dirname(process.argv[1]), "work");
 const errors = [];
+const opened = [];                      // tabs the page opened (window.open is stubbed)
 
 async function page() {
   const html = await (await fetch(BASE + "/")).text();
@@ -25,6 +26,7 @@ async function page() {
   w.HTMLCanvasElement.prototype.getContext = function () { return { font: "", fillStyle: "", textBaseline: "", measureText: t => ({ width: 7 * t.length }), fillText() {} }; };
   w.document.execCommand = () => true;
   w.ACCELOTL_TOKEN = (html.match(/ACCELOTL_TOKEN = "([0-9a-f]+)"/) || [])[1];
+  w.open = () => { const t = { location: { href: "" }, closed: false, close() { this.closed = true; } }; opened.push(t); return t; };
   const run = f => w.eval(fs.readFileSync(path.join(UI, f), "utf8"));
   run("vendor/three.min.js");
   w.THREE.WebGLRenderer = class { constructor(o) { this.domElement = o.canvas; } setPixelRatio() {} setSize() {} setTransparentSort() {} clearStencil() {}
@@ -79,9 +81,81 @@ const active = async () => (await (await fetch(BASE + "/api/projects")).json()).
 
     // ---- details (the arrow on the right)
     click(rowOf("alpha").querySelector('[data-act="details"]'));
-    await until(() => /contents/.test(($("pjTable").querySelector("tr.pdetails") || {}).textContent || ""), 10000, "details", $);
+    await until(() => /Fieldmaps/.test(($("pjTable").querySelector("tr.pdetails") || {}).textContent || ""), 10000, "details", $);
+    const det0 = $("pjTable").querySelector("tr.pdetails").textContent.replace(/\s+/g, " ");
+    step("the dropdown: fieldmaps and beam input first, the rest under Show details", /Fieldmaps.*none yet.*Beam input.*none yet.*Show details/.test(det0) && !/contents/.test(det0), det0.slice(0, 160));
+    click($("pjTable").querySelector('tr.pdetails [data-act="more"]'));
+    await until(() => /contents/.test($("pjTable").querySelector("tr.pdetails").textContent), 5000, "more", $);
     const det = $("pjTable").querySelector("tr.pdetails").textContent.replace(/\s+/g, " ");
     step("details: description, contents, file and run", /2 parts/.test(det) && /0 CAD imports/.test(det) && /alpha\.acc/.test(det) && /not run yet/.test(det), det.slice(0, 160));
+
+    // ---- fieldmaps and beam files: added where they are, switched on and off (written into the file at once)
+    const alphaAcc0 = path.join(WORK, "projects", "alpha", "alpha.acc");
+    const det1 = () => $("pjTable").querySelector("tr.pdetails");
+    const addInput = async (act, file, set) => {
+      click(det1().querySelector(`[data-act="${act}"]`));
+      await until(() => !$("browseModal").hidden && $("browsePath").value, 10000, "chooser", $);
+      $("browsePath").value = path.join(WORK, "projects", "inputs"); click($("browseGo"));
+      await until(() => $("browseList").querySelector(`[data-file="${file}"]`), 10000, "inputs", $);
+      click($("browseList").querySelector(`[data-file="${file}"]`)); click($("browseOk"));
+      await until(() => !$("swModal").hidden, 5000, "add dialog", $);
+      if (set) set();
+      const before = fs.readFileSync(alphaAcc0, "utf8");
+      click($("swOk"));
+      await until(() => fs.readFileSync(alphaAcc0, "utf8") !== before && $("swModal").hidden, 10000, "added", $);
+      await until(() => det1() && /Fieldmaps/.test(det1().textContent), 5000, "re-rendered", $);
+    };
+    await addInput("add-field", "map.fld", () => { $("swScale").value = "2"; });
+    step("add a fieldmap: a line using it where it is, switched on", /\nfieldmap map file=\.\.\/inputs\/map\.fld scale=2 enabled=1\n/.test(fs.readFileSync(alphaAcc0, "utf8")) &&
+         !!det1().querySelector('input[type="checkbox"][data-sw]:checked'), fs.readFileSync(alphaAcc0, "utf8").split("\n").filter(l => /fieldmap/.test(l)).join(" | "));
+    await addInput("add-beam", "b1.txt");
+    await addInput("add-beam", "b2.txt", () => { $("swPos").value = "0,0,-50"; });
+    let atext = fs.readFileSync(alphaAcc0, "utf8");
+    step("add two beam files: the newest is on, the other commented out (one beam at a time)", /\n# beam file=\.\.\/inputs\/b1\.txt enabled=0\nbeam file=\.\.\/inputs\/b2\.txt position=0,0,-50 enabled=1\n/.test(atext) &&
+         det1().querySelectorAll('input[type="radio"]').length === 2, atext.split("\n").filter(l => /beam/.test(l)).join(" | "));
+    const radio1 = [...det1().querySelectorAll('input[type="radio"]')].find(r => /b1\.txt/.test(r.closest("label").textContent));
+    radio1.checked = true; radio1.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await until(() => /\nbeam file=\.\.\/inputs\/b1\.txt enabled=1\n/.test(fs.readFileSync(alphaAcc0, "utf8")), 10000, "radio", $);
+    atext = fs.readFileSync(alphaAcc0, "utf8");
+    step("choosing another beam switches the first back on and the other off", /\n# beam file=\.\.\/inputs\/b2\.txt position=0,0,-50 enabled=0\n/.test(atext), atext.split("\n").filter(l => /beam/.test(l)).join(" | "));
+    await until(() => det1() && det1().querySelector('input[type="checkbox"][data-sw]'), 5000, "rows", $);
+    const box = det1().querySelector('input[type="checkbox"][data-sw]');
+    box.checked = false; box.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await until(() => /\n# fieldmap map file=\.\.\/inputs\/map\.fld scale=2 enabled=0\n/.test(fs.readFileSync(alphaAcc0, "utf8")), 10000, "untick", $);
+    step("unticking a fieldmap comments it out with enabled=0", true);
+
+    // ---- Multi-Beam Mode: checkboxes, a share bar with a handle, typed shares; written at once
+    const aread = () => fs.readFileSync(alphaAcc0, "utf8");
+    const beamLines = () => aread().split("\n").filter(l => /beam file=/.test(l)).join(" | ");
+    click(det1().querySelector('[data-act="multibeam"]'));
+    await until(() => det1() && det1().querySelector('[data-act="multibeam"]').getAttribute("aria-pressed") === "true", 5000, "multi on", $);
+    step("Multi-Beam Mode: the beams get checkboxes", det1().querySelectorAll('input[type="checkbox"][data-multi]').length === 2 && !det1().querySelector('input[type="radio"]'));
+    const cb2 = [...det1().querySelectorAll('input[data-multi]')].find(r => /b2\.txt/.test(r.closest("label").textContent));
+    cb2.checked = true; cb2.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await until(() => /\nbeam file=\.\.\/inputs\/b2\.txt position=0,0,-50 enabled=1 percent=50\n/.test(aread()), 10000, "second beam", $);
+    await until(() => det1() && det1().querySelector(".pmixtack"), 5000, "bar", $);
+    step("a second beam ticked: both on, 50 % each, one handle on the bar", /\nbeam file=\.\.\/inputs\/b1\.txt enabled=1 percent=50\n/.test(aread()) &&
+         det1().querySelectorAll(".pmixtack").length === 1 && [...det1().querySelectorAll(".pmixpct")].map(x => x.textContent).join("/") === "50 %/50 %", beamLines());
+    const tack = det1().querySelector(".pmixtack");
+    tack.dispatchEvent(new w.MouseEvent("pointerdown", { bubbles: true, clientX: 600 }));
+    w.document.dispatchEvent(new w.MouseEvent("pointermove", { bubbles: true, clientX: 900 }));
+    w.document.dispatchEvent(new w.MouseEvent("pointerup", { bubbles: true, clientX: 900 }));
+    await until(() => /b1\.txt enabled=1 percent=75\n/.test(aread()), 10000, "drag", $);
+    step("dragging the handle to 75 %: written at once", /b2\.txt position=0,0,-50 enabled=1 percent=25\n/.test(aread()), beamLines());
+    await until(() => det1() && det1().querySelectorAll(".pmixpct").length === 2, 5000, "labels", $);
+    const lab2 = det1().querySelectorAll(".pmixpct")[1];
+    click(lab2);
+    const pin = lab2.querySelector("input");
+    step("clicking a share makes it editable", !!pin && pin.value === "25");
+    pin.value = "40"; pin.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await until(() => /b2\.txt position=0,0,-50 enabled=1 percent=40\n/.test(aread()), 10000, "typed", $);
+    step("typing 40 %: the other beam gets the rest", /b1\.txt enabled=1 percent=60\n/.test(aread()), beamLines());
+    await until(() => det1() && det1().querySelector('[data-act="multibeam"]'), 5000, "rerender", $);
+    click(det1().querySelector('[data-act="multibeam"]'));
+    await until(() => /\n# beam file=\.\.\/inputs\/b2\.txt position=0,0,-50 enabled=0 percent=40\n/.test(aread()), 10000, "multi off", $);
+    step("Multi-Beam Mode off: the largest share stays on, the others are switched off", /\nbeam file=\.\.\/inputs\/b1\.txt enabled=1 percent=100\n/.test(aread()) &&
+         !!det1().querySelector('input[type="radio"]'), beamLines());
+    click(rowOf("alpha").querySelector('[data-act="details"]'));       // close the details again
 
     // ---- pin, archive, trash, restore
     click(rowOf("alpha").querySelector('[data-act="pin"]'));
@@ -107,13 +181,13 @@ const active = async () => (await (await fetch(BASE + "/api/projects")).json()).
 
     // ---- duplicate, rename, search
     await menu("alpha", "duplicate");
-    await until(() => rowOf("alpha-copy"), 10000, "duplicate", $);
-    step("duplicate: a copy next to the original", fs.existsSync(path.join(WORK, "projects", "alpha", "alpha-copy.acc")));
-    await menu("alpha-copy", "rename");
+    await until(() => rowOf("alpha_1"), 10000, "duplicate", $);
+    step("duplicate: a copy next to the original", fs.existsSync(path.join(WORK, "projects", "alpha", "alpha_1.acc")));
+    await menu("alpha_1", "rename");
     await until(() => !$("newModal").hidden, 5000, "rename dialog", $);
     $("newName").value = "gamma"; click($("newOk"));
     await until(() => rowOf("gamma"), 10000, "rename", $);
-    step("rename: the file is renamed", fs.existsSync(path.join(WORK, "projects", "alpha", "gamma.acc")) && !fs.existsSync(path.join(WORK, "projects", "alpha", "alpha-copy.acc")));
+    step("rename: the file is renamed", fs.existsSync(path.join(WORK, "projects", "alpha", "gamma.acc")) && !fs.existsSync(path.join(WORK, "projects", "alpha", "alpha_1.acc")));
     $("pjSearch").value = "gam"; $("pjSearch").dispatchEvent(new w.Event("input"));
     step("search", names() === "gamma", names());
     $("pjSearch").value = ""; $("pjSearch").dispatchEvent(new w.Event("input"));
@@ -268,9 +342,31 @@ const active = async () => (await (await fetch(BASE + "/api/projects")).json()).
     step("the open project as G4beamline input", /^box plate width=60 height=150 length=0\.05 material=Scint/m.test(g4text) && /^place plate x=0 y=0 z=250 rotation=Y-37\.5 coordinates=global$/m.test(g4text) &&
          /^material Scint density=1\.032 /m.test(g4text), g4name);
 
+    // ---- Open in a new tab: another instance; opening that project again offers a duplicate
+    const rowP = n => [...$("pjTable").querySelectorAll("tr.prow")].find(r => r.querySelector(".pname").textContent === n);
+    click3(rowP("beta").querySelector('[data-act="menu"]'));
+    await until(() => $("pjMenu"), 5000, "menu", $);
+    click3($("pjMenu").querySelector('[data-act="open-new"]'));
+    await until(() => opened.length && opened[opened.length - 1].location.href, 30000, "new tab", $);
+    const newUrl = opened[opened.length - 1].location.href;
+    const st2 = await (await fetch(newUrl + "api/state")).json();
+    step("Open in a new tab: a second Accelotl instance shows the project", st2.path === path.join(WORK, "projects", "beta", "beta.acc") && newUrl !== BASE + "/", newUrl);
+    await until(() => rowP("beta") && /open in another tab/.test(rowP("beta").textContent), 15000, "tagged", $);
+    step("…and the list marks it as open in another tab", true);
+    click3(rowP("beta").querySelector(".pname"));
+    await until(() => !$("dupModal").hidden, 5000, "already open", $);
+    step("opening it again here: already open, a duplicate is offered", /beta\.acc is already open in another tab/.test($("dupTitle").textContent) &&
+         /beta_1\.acc/.test($("dupText").textContent), $("dupTitle").textContent);
+    click3($("dupYes"));
+    const beta1 = path.join(WORK, "projects", "beta", "beta_1.acc");
+    await until(() => w.ACCELOTL_DEBUG.S.leaving, 30000, "duplicate opened", $);
+    step("Create a duplicate: beta_1.acc, opened here (the other tab keeps beta)", fs.existsSync(beta1) && (await active()) === beta1 &&
+         (await (await fetch(newUrl + "api/state")).json()).path.endsWith("beta.acc"));
+
     // ---- a new project (created and opened)
     click3($("pjNew"));
     await until(() => !$("newModal").hidden, 5000, "new dialog", $);
+    w.ACCELOTL_DEBUG.S.leaving = false;          // (set by the duplicate opened above)
     $("newName").value = "delta"; $("newName").dispatchEvent(new w.Event("input"));
     step("the dialog says where the project goes", $("newWhere").textContent === `creates ${path.join(WORK, "projects")}/delta/delta.acc`, $("newWhere").textContent);
     click3($("newOk"));

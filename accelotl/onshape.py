@@ -9,7 +9,7 @@ Endpoints, parameters, JSON fields and the request signature follow Onshape's of
 (onshape-client 1.6.3, generated from Onshape's API specification). Two things that client does not state are checked
 when the data arrive instead of being assumed: mass-property values may be [nominal, min, max] triples (the median is
 the nominal value either way), and volumes are expected in m^3 (the volume check reports it if the ratio says else).
-Both held on a real assembly (2026-12-01: the median Accelotl/Onshape volume ratio was 0.99999).
+Both held on a real assembly (the median Accelotl/Onshape volume ratio was 0.99999).
 
 Credentials: environment ACCELOTL_ONSHAPE_ACCESS_KEY and ACCELOTL_ONSHAPE_SECRET_KEY, or {"onshape": {"access_key",
 "secret_key"}} in ~/.config/accelotl/config.json. Accelotl never writes them anywhere, and only sends signed requests

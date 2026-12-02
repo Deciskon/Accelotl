@@ -111,7 +111,7 @@ class Files(Base):
             with self.assertRaises(projects.ProjectError, msg=bad):
                 projects.new_project(self.d, bad)
         c1, c2 = projects.duplicate(p), projects.duplicate(p)
-        self.assertEqual([os.path.basename(c1), os.path.basename(c2)], ["Proj_1-copy.acc", "Proj_1-copy2.acc"])
+        self.assertEqual([os.path.basename(c1), os.path.basename(c2)], ["Proj_1_1.acc", "Proj_1_2.acc"])
         r = projects.rename(c1, "other")
         self.assertTrue(os.path.exists(r) and not os.path.exists(c1))
         with self.assertRaises(projects.ProjectError):

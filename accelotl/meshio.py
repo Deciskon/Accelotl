@@ -9,7 +9,6 @@ Written: OBJ (one object per part), 3MF (one object per part, with its colour) a
 float64 vertices so no digits are lost, unlike STL's float32), all in millimetres and global coordinates.
 """
 import array
-import math
 import re
 import struct
 import zipfile

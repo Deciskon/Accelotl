@@ -18,7 +18,7 @@ kept as comments, never dropped silently.
 
 EXPORT (`write`): an Accelotl model as G4beamline input; see write().
 
-Conventions (verified on the 187 placements of a G4beamline 3.08 model in reference/): `rotation=X90,Y30`
+Conventions (verified on the 187 placements of a G4beamline 3.08 model): `rotation=X90,Y30`
 turns the element about the fixed axes in order, R = R_Y(30) R_X(90) (the .acc convention); a boolean's
 rotation= is the FRAME rotation of element2 (Geant4's boolean constructor), so element2 is turned by R^T.
 The rest follows the G4beamline 3 user's guide as far as it could be checked: G4beamline itself was not
@@ -707,7 +707,6 @@ def convert(path, out_dir, name, params=None):
     base = os.path.dirname(os.path.abspath(path))
     S = Solids(r, base)
     world_mat = "G4_Galactic"
-    native_kinds = {"box", "tubs", "sphere", "polycone"}
     acc_lines, gdml_parts, overrides = [], [], []
     report = {"parts": 0, "native": 0, "gdml": 0, "skipped": 0}
 

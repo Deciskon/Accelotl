@@ -14,7 +14,7 @@ import math
 import os
 import struct
 
-from .geom import I3, Transform
+from .geom import Transform
 
 _OCP = None
 
@@ -725,9 +725,8 @@ def _xcaf_doc(items, flat=False):
     from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ColorType
     from OCP.TDataStd import TDataStd_Name
     from OCP.Quantity import Quantity_Color, Quantity_TypeOfColor
-    from OCP.gp import gp_Trsf, gp_Ax3, gp_Pnt, gp_Dir
+    from OCP.gp import gp_Trsf
     from OCP.TopLoc import TopLoc_Location
-    from OCP.IFSelect import IFSelect_RetDone
 
     doc = TDocStd_Document(TCollection_ExtendedString("accelotl-export"))
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())

@@ -11,6 +11,9 @@ __pycache__/
 # the runner's build directory
 runner/build/
 
+# the manual's sources and the tools that build it (the manual itself is Accelotl-Manual.pdf)
+docs/manual/
+
 # GUI tests: node modules and their throwaway work files
 tests/ui/work/
 tests/ui/node_modules/

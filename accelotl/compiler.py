@@ -1,7 +1,7 @@
 """The .acc compiler: source text -> model (parts, materials, imports, ...) -> scene.
 
-The scene is what the GUI draws; from milestone 2 on the same model is written as
-GDML + macro for the Geant4 runner, so viewer and simulation cannot disagree.
+The scene is what the GUI draws; the same model is written as the geometry package for
+the Geant4 runner (package.py), so viewer and simulation cannot disagree.
 Every placement remembers where it came from in the source (statement, line, and
 for CAD parts the import and the part path), which is what GUI edits use.
 """
@@ -13,7 +13,7 @@ import time
 
 from . import cad, expr, materials, syntax
 from .expr import ExprError, fmt
-from .geom import I3, Transform, rotation_matrix, rotation_string, mvec, mmul, mT
+from .geom import I3, Transform, rotation_matrix, rotation_string, mvec
 from .syntax import Diagnostic
 
 SHAPES = {
@@ -152,6 +152,12 @@ class Model:
         self.diagnostics = []
 
 
+def _text(st, key, m, default=None):
+    """a text value (a name: material, particle, mode, ...) with its $parameters substituted"""
+    v = st.value(key)
+    return default if v is None else expr.substitute(v, m.params)
+
+
 def compile_text(text, path, params=None, cache=None):
     """-> Model. Never raises for problems in the input: they become diagnostics."""
     m = Model()
@@ -200,7 +206,7 @@ def compile_text(text, path, params=None, cache=None):
         a = st.get("color")
         if a is None:
             return default
-        v = a.value.strip()
+        v = expr.substitute(a.value, m.params).strip()
         if v.startswith("#") and len(v) in (7, 9):
             c = [int(v[i:i + 2], 16) / 255 for i in range(1, len(v), 2)]
         else:
@@ -232,7 +238,7 @@ def compile_text(text, path, params=None, cache=None):
                     m.params[a.key] = expr.evaluate_param(a.value, m.params)
             elif cmd == "world":
                 check_keys(st, {"material", "size", "margin", "stepmax"})
-                m.world.update(material=st.value("material", "G4_Galactic"), line=st.line,
+                m.world.update(material=_text(st, "material", m, "G4_Galactic"), line=st.line,
                                size=vec(st, "size", 3), margin=num(st, "margin", "50"),
                                stepmax=_stepmax(m, st.get("stepmax"), diag), stepmax_node=st.get("stepmax"))
             elif cmd == "material":
@@ -253,9 +259,9 @@ def compile_text(text, path, params=None, cache=None):
                 key = f"{name}#{_signature(solid)}"     # content-addressed: the GUI caches solids by key
                 m.solids[key] = solid
                 group = "detectors" if cmd == "virtualdetector" else "solids"
-                mat = st.value("material", m.world["material"] if cmd == "virtualdetector" else None)
+                mat = _text(st, "material", m, m.world["material"] if cmd == "virtualdetector" else None)
                 en = st.get("enabled")
-                sens = "virtual" if cmd == "virtualdetector" else st.value("sensitive", "none")
+                sens = "virtual" if cmd == "virtualdetector" else _text(st, "sensitive", m, "none")
                 if sens not in SENSITIVE + ("virtual",):
                     diag("error", st.get("sensitive"), f"sensitive: one of {', '.join(SENSITIVE)}"); sens = "none"
                 # colour: color= if given, else (display only) the material's colour; detectors a faint cyan
@@ -278,6 +284,8 @@ def compile_text(text, path, params=None, cache=None):
                     raise ExprError("override PATTERN key=value ... (PATTERN: import/part/path, * and ? allowed)")
                 overrides.append(st)
             elif cmd in ("fieldmap", "field"):
+                if not _enabled(st, m):              # enabled=0: switched off (the Projects tab also comments it out)
+                    continue
                 _field(st, m, base, cmd, num, vec, transform_of, check_keys, diag)
             elif cmd == "trigger":
                 check_keys(st, TRIGGER_KEYS)
@@ -292,7 +300,7 @@ def compile_text(text, path, params=None, cache=None):
                 if st.get("eta"):
                     sp["eta"] = num(st, "eta")
                 elif st.get("edm"):
-                    part = st.value("particle", "mu+")
+                    part = _text(st, "particle", m, "mu+")
                     if part not in PARTICLE_MASS:
                         raise ExprError(f"spin particle=: one of {', '.join(PARTICLE_MASS)} (needed to turn edm= into eta)")
                     sp["edm_ecm"] = num(st, "edm")
@@ -304,9 +312,10 @@ def compile_text(text, path, params=None, cache=None):
                 tr = {}
                 for a in st.args:
                     if a.key == "stepper":
-                        if a.value not in ("dp745", "rk4"):
+                        stepper = expr.substitute(a.value, m.params)
+                        if stepper not in ("dp745", "rk4"):
                             diag("error", a, "stepper: dp745 (Dormand-Prince 7/4/5) or rk4 (classical Runge-Kutta)"); continue
-                        tr["stepper"] = a.value
+                        tr["stepper"] = stepper
                     elif a.key:
                         v = num(st, a.key)
                         if v <= 0:
@@ -315,9 +324,13 @@ def compile_text(text, path, params=None, cache=None):
                 m.tracking = tr
             elif cmd == "beam":
                 check_keys(st, BEAM_KEYS)
-                if m.beams:
-                    diag("error", st, f"only one beam per file (the first is on line {m.beams[0]['line']})"); continue
-                m.beams.append(_beam(st, m, base, num, vec, diag))
+                if not _enabled(st, m):
+                    continue
+                b = _beam(st, m, base, num, vec, diag)
+                b["percent"] = num(st, "percent", required=False)
+                if b["percent"] is not None and b["percent"] <= 0:
+                    diag("error", st.get("percent"), "percent= must be > 0 (switch the beam off instead: enabled=0)")
+                m.beams.append(b)
             elif cmd == "trajectories":
                 check_keys(st, {"colors"})
                 m.trajectories = {"colors": trajectory_colors(expr.substitute(st.value("colors", ""), m.params)), "line": st.line}
@@ -326,12 +339,12 @@ def compile_text(text, path, params=None, cache=None):
                 sm = num(st, "stepmax", required=False)
                 if sm is not None and sm <= 0:
                     raise ExprError("stepmax must be > 0 (mm)")
-                m.physics = {"list": st.positional[0].value if st.positional else "FTFP_BERT", "stepmax": sm, "line": st.line}
+                m.physics = {"list": expr.substitute(st.positional[0].value, m.params) if st.positional else "FTFP_BERT", "stepmax": sm, "line": st.line}
             elif cmd == "output":
                 check_keys(st, {"dir", "virtual", "edep", "trigger", "decays", "seeds", "format"})
-                if st.value("format", "root") not in ("root", "csv"):
+                if _text(st, "format", m, "root") not in ("root", "csv"):
                     raise ExprError("output format: root or csv")
-                m.output = {"dir": expr.substitute(st.value("dir", ""), m.params) or None, "line": st.line, "format": st.value("format", "root"),
+                m.output = {"dir": expr.substitute(st.value("dir", ""), m.params) or None, "line": st.line, "format": _text(st, "format", m, "root"),
                             "virtual": num(st, "virtual", "1") != 0, "edep": num(st, "edep", "1") != 0,
                             "trigger": num(st, "trigger", "1") != 0, "decays": _decays(expr.substitute(st.value("decays", "mu+,mu-"), m.params)),
                             "seeds": num(st, "seeds", "0") != 0}
@@ -416,6 +429,15 @@ def _world_box(m):
     else:
         half = [n + m.world.get("margin", 50.0) for n in need]
     m.world["half"] = half
+    if len(m.beams) > 1:                           # Multi-Beam Mode: each event from one beam, drawn by percent=
+        for b in m.beams:
+            if b.get("percent") is None:
+                m.diagnostics.append(Diagnostic("error", b["line"], 1, "several beams are switched on (Multi-Beam Mode): give each a "
+                                                "percent= (its share of the events), or switch all but one off (enabled=0)", 200))
+        shares = [b["percent"] for b in m.beams if b.get("percent")]
+        if len(shares) == len(m.beams) and abs(sum(shares) - 100) > 1e-6:
+            m.diagnostics.append(Diagnostic("warning", m.beams[0]["line"], 1, f"the beams' percent= add up to {sum(shares):g}, not 100: "
+                                            "they are used as relative shares", 200))
     for b in m.beams:
         if b.get("type") == "file" and b.get("position") and b.get("preview_max"):
             mx = b["preview_max"]
@@ -441,7 +463,7 @@ def _material(st, m, diag):
             if kind:
                 raise ExprError("use either elements= or fractions=")
             kind = key
-            for item in expr.split_top(a.value):
+            for item in expr.split_top(expr.substitute(a.value, m.params)):
                 if ":" not in item:
                     raise ExprError(f"{key}: '{item}' should be name:amount")
                 ref, amount = item.split(":", 1)
@@ -458,7 +480,7 @@ def _material(st, m, diag):
         s = sum(a for _, a in comp)
         if abs(s - 1) > 1e-6:
             raise ExprError(f"mass fractions sum to {fmt(s)}, not 1")
-    m.materials[name] = {"name": name, "density": dens, kind: comp, "state": st.value("state", "solid"), "line": st.line}
+    m.materials[name] = {"name": name, "density": dens, kind: comp, "state": _text(st, "state", m, "solid"), "line": st.line}
 
 
 def _shape_solid(shape, st, num, vec, params):
@@ -493,7 +515,7 @@ def _shape_solid(shape, st, num, vec, params):
     raise ExprError(f"unknown shape {shape}")
 
 
-BEAM_KEYS = {"file", "first", "last", "scale", "particle", "momentum", "energy", "position", "rotation", "direction", "polarization"}
+BEAM_KEYS = {"enabled", "percent", "file", "first", "last", "scale", "particle", "momentum", "energy", "position", "rotation", "direction", "polarization"}
 TRACKING_KEYS = {"stepper", "deltaChord", "deltaOneStep", "deltaIntersection", "epsMin", "epsMax", "minStep", "maxStep"}
 PARTICLE_MASS = {"mu+": 105.6583755, "mu-": 105.6583755, "e+": 0.51099895, "e-": 0.51099895, "proton": 938.27208816}   # MeV
 HBARC_MEV_CM = 1.973269804e-11                                                                                      # hbar c in MeV*cm
@@ -660,6 +682,17 @@ def _resolve_triggers(m, triggers):
                            f"{f['t0'] + t['window'] - start:g} ns")
 
 
+def _enabled(st, m):
+    """enabled= on a fieldmap, field or beam: 1 (default) or 0"""
+    a = st.get("enabled")
+    if a is None:
+        return True
+    v = expr.evaluate(a.value, m.params)
+    if v not in (0, 1):
+        raise ExprError("enabled: 1 (on) or 0 (off)")
+    return v == 1
+
+
 def _field(st, m, base, cmd, num, vec, transform_of, check_keys, diag):
     """`fieldmap NAME file= ...` or `field NAME uniform B= E= [size=] ...`"""
     from . import fields
@@ -667,7 +700,7 @@ def _field(st, m, base, cmd, num, vec, transform_of, check_keys, diag):
     name = pos[0].value if pos else f"field{len(m.fields) + 1}"
     if any(f["name"] == name for f in m.fields):
         raise ExprError(f"field name '{name}' is already used")
-    common = {"scale", "position", "rotation", "time", "t0", "trigger"}
+    common = {"scale", "position", "rotation", "time", "t0", "trigger", "enabled"}
     f = {"name": name, "line": st.line, "scale": num(st, "scale", "1"), "transform": transform_of(st), "t0": num(st, "t0", "0")}
     if st.get("time"):
         tp = os.path.normpath(os.path.join(base, expr.substitute(st.value("time"), m.params)))
@@ -722,7 +755,7 @@ def _beam(st, m, base, num, vec, diag):
         L = math.sqrt(sum(x * x for x in d))
         if L == 0:
             raise ExprError("direction must not be zero")
-        return {"type": "gun", "particle": st.value("particle"), "momentum": num(st, "momentum", required=False),
+        return {"type": "gun", "particle": _text(st, "particle", m), "momentum": num(st, "momentum", required=False),
                 "energy": num(st, "energy", required=False), "position": pos, "direction": [x / L for x in d], "line": st.line, "n": 1,
                 "polarization": vec(st, "polarization", 3)}
     scale = num(st, "scale", "1")
@@ -775,19 +808,19 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     fmt_ = IMPORT_FORMATS.get(ext)
     if fmt_ is None:
         raise ExprError("import supports CAD files (.step/.stp, .igs/.iges, .brep, .stl, .3mf, .obj, .ply) and .gdml")
-    iname = st.value("name") or os.path.splitext(os.path.basename(path))[0]
+    iname = _text(st, "name", m) or os.path.splitext(os.path.basename(path))[0]
     iname = cad._sanitize(iname)
     if iname in names_seen:
         raise ExprError(f"name '{iname}' is already used on line {names_seen[iname]} (give the import a name=)")
     names_seen[iname] = st.line
     tol = num(st, "tol", fmt(DEFAULT_TOL))
     angtol = num(st, "angtol", fmt(DEFAULT_ANGTOL))
-    mode = st.value("mode", "auto")
+    mode = _text(st, "mode", m, "auto")
     if mode not in MODES:
         raise ExprError(f"mode: one of {', '.join(MODES)}")
     if tol <= 0:
         raise ExprError("tol must be > 0 (mm)")
-    units = st.value("units", "mm")
+    units = _text(st, "units", m, "mm")
     scale = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "inch": 25.4, "um": 1e-3}.get(units)
     if scale is None:
         raise ExprError("units: mm, cm, m, inch or um (STL, OBJ and PLY files carry no unit)")
@@ -800,18 +833,18 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
     pin = st.get("sha")
     pin_ok = None
     if pin:
-        pin_ok = digest.startswith(pin.value.lower())
+        pin_ok = digest.startswith(expr.substitute(pin.value, m.params).lower())
         if not pin_ok:
-            diag("error", pin, f"'{rel}' changed since its version was locked (sha {pin.value} -> {digest[:12]}); review the change in the Projects tab")
+            diag("error", pin, f"'{rel}' changed since its version was locked (sha {expr.substitute(pin.value, m.params)} -> {digest[:12]}); review the change in the Projects tab")
     for w in warns:
         diag("warning", st, w)
-    imp = {"id": iname, "file": rel, "abs": path, "format": fmt_, "sha": digest, "pinned": pin.value if pin else None,
+    imp = {"id": iname, "file": rel, "abs": path, "format": fmt_, "sha": digest, "pinned": expr.substitute(pin.value, m.params) if pin else None,
            "pin_ok": pin_ok, "line": st.line, "tol": tol, "angtol": angtol, "mode": mode, "mtime": mtime, "size": size,
-           "read_seconds": secs, "cad": st.value("cad"), "cadv": st.value("cadv"), "transform": T_imp.as_dict(), "parts": 0,
+           "read_seconds": secs, "cad": _text(st, "cad", m), "cadv": _text(st, "cadv", m), "transform": T_imp.as_dict(), "parts": 0,
            "ntri": 0, "worst_deviation": 0.0, "tol_misses": 0, "not_watertight": 0, "exact": 0, "max_dvol_pct": 0.0,
            "max_brep_tolerance": 0.0, "coarse_cad": 0}
     m.imports.append(imp)
-    default_mat = st.value("material")
+    default_mat = _text(st, "material", m)
     default_color = None
     try:
         default_color = color_of(st, None)
@@ -832,7 +865,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
                     if a.key:
                         o[a.key] = (a, ost)
         def ov(key, default=None):
-            return o[key][0].value if key in o else default
+            return expr.substitute(o[key][0].value, m.params) if key in o else default
         try:
             ptol = expr.evaluate(ov("tol"), m.params) if "tol" in o else tol
             pang = expr.evaluate(ov("angtol"), m.params) if "angtol" in o else angtol
@@ -853,7 +886,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
         enabled = True
         if "enabled" in o:
             enabled = expr.evaluate(ov("enabled"), m.params) != 0
-        sens = ov("sensitive", st.value("sensitive", "none"))
+        sens = ov("sensitive", _text(st, "sensitive", m, "none"))
         if sens not in SENSITIVE:
             diag("error", o["sensitive"][0] if "sensitive" in o else st.get("sensitive"), f"sensitive: one of {', '.join(SENSITIVE)}"); sens = "none"
         # representation
@@ -1048,17 +1081,17 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
     pin = st.get("sha")
     pin_ok = None
     if pin:
-        pin_ok = digest.startswith(pin.value.lower())
+        pin_ok = digest.startswith(expr.substitute(pin.value, m.params).lower())
         if not pin_ok:
-            diag("error", pin, f"'{rel}' changed since its version was locked (sha {pin.value} -> {digest[:12]}); review the change in the Projects tab")
+            diag("error", pin, f"'{rel}' changed since its version was locked (sha {expr.substitute(pin.value, m.params)} -> {digest[:12]}); review the change in the Projects tab")
     wv = g.volumes[g.world]
     wsol = g.solids[wv["solid"]]
     world = {"volume": gdml.clean(g.world), "material": gdml.clean(wv["material"]), "solid": wsol["type"]}
     if wsol["type"] == "G4Box":
         world["size"] = [2 * wsol["dx"], 2 * wsol["dy"], 2 * wsol["dz"]]
-    imp = {"id": iname, "file": rel, "abs": path, "format": "gdml", "sha": digest, "pinned": pin.value if pin else None,
+    imp = {"id": iname, "file": rel, "abs": path, "format": "gdml", "sha": digest, "pinned": expr.substitute(pin.value, m.params) if pin else None,
            "pin_ok": pin_ok, "line": st.line, "tol": tol, "angtol": angtol, "mode": "exact", "mtime": mtime, "size": size,
-           "read_seconds": secs, "cad": st.value("cad"), "cadv": st.value("cadv"), "transform": T_imp.as_dict(), "parts": 0,
+           "read_seconds": secs, "cad": _text(st, "cad", m), "cadv": _text(st, "cadv", m), "transform": T_imp.as_dict(), "parts": 0,
            "ntri": 0, "worst_deviation": 0.0, "tol_misses": 0, "not_watertight": 0, "exact": 0, "max_dvol_pct": 0.0,
            "max_brep_tolerance": 0.0, "coarse_cad": 0, "world": world, "materials": {}, "solid_types": []}
     m.imports.append(imp)
@@ -1081,7 +1114,7 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
         pid = iname + "/" + "/".join(p["path"])
         o = _overrides_for(pid, overrides, m)
         def ov(key, default=None):
-            return o[key][0].value if key in o else default
+            return expr.substitute(o[key][0].value, m.params) if key in o else default
         try:
             ptol = expr.evaluate(ov("tol"), m.params) if "tol" in o else tol
             pang = expr.evaluate(ov("angtol"), m.params) if "angtol" in o else angtol
@@ -1142,7 +1175,7 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
         if parent is not None and not finals[parent][2]:
             enabled = False                             # a daughter cannot exist without its mother
         finals.append((pid, F, enabled))
-        sens = ov("sensitive", st.value("sensitive", "none"))
+        sens = ov("sensitive", _text(st, "sensitive", m, "none"))
         if sens not in SENSITIVE:
             diag("error", o["sensitive"][0] if "sensitive" in o else st.get("sensitive"), f"sensitive: one of {', '.join(SENSITIVE)}"); sens = "none"
         material = ov("material", matmap[p["material"]])
@@ -1225,7 +1258,6 @@ def _num(x):
 
 
 def describe(p, m):
-    T = p.transform
     gd = bool(p.cad) and p.cad.get("format") == "gdml"
     lines = [p.id + (f"   ({'GDML volume' if gd else 'CAD'}: {p.cad['product']})" if p.cad else "")]
     r = p.rep

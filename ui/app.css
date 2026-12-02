@@ -25,7 +25,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 /* ---- top bar */
 .top { display: flex; align-items: center; gap: 12px; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); min-height: 44px; }
-.brand { font-weight: 650; letter-spacing: .02em; }
+.brand { font-weight: 650; letter-spacing: .02em; display: flex; align-items: center; gap: 9px; }
+.brand .logo { display: block; height: 32px; width: auto; border-radius: 7px; }
 .file { font: 12px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34vw; }
 .tabs { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; margin-left: auto; }
 .tabs button { border: 0; background: var(--panel); padding: 5px 14px; cursor: pointer; font-weight: 500; position: relative; }
@@ -200,6 +201,30 @@ table.ptable { border-collapse: separate; border-spacing: 0; background: var(--p
 .pdgrid > span:nth-child(odd) { color: var(--muted); }
 .pdgrid code { font: 12px var(--mono); word-break: break-all; }
 .pdesc { margin: 0 0 4px; color: var(--fg); white-space: pre-wrap; font-size: 12.5px; }
+.psw { display: grid; gap: 2px; margin: 4px 0 10px; }
+.pswh { display: flex; align-items: center; gap: 10px; margin: 8px 0 2px; font-size: 12.5px; }
+.pswh .btn { margin-left: auto; }
+.pswrow { display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-radius: 5px; font-size: 12.5px; cursor: pointer; }
+.pswrow:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.pswrow:not(.on) { color: var(--muted); }
+.pswrow:not(.on) code { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); }
+.pswrow code { font: 12px var(--mono); word-break: break-all; }
+.pswrow .pswline { margin-left: auto; white-space: nowrap; }
+.pswnone { margin: 2px 8px; font-size: 12px; }
+.tag.badtag { color: var(--err); border-color: var(--err); }
+.btn.pmulti[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.pmix { margin: 8px 8px 4px; }
+.pmixbar { position: relative; height: 24px; border-radius: 6px; background: var(--soft); border: 1px solid var(--line); }
+.pmixseg { position: absolute; top: 0; bottom: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.pmixseg:first-child { border-radius: 5px 0 0 5px; } .pmixseg:last-of-type { border-radius: 0 5px 5px 0; }
+.pmixseg span { color: #fff; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; text-shadow: 0 0 2px rgba(0,0,0,.5); }
+.pmixtack { position: absolute; top: -4px; bottom: -4px; width: 10px; margin-left: -5px; border-radius: 4px; background: var(--panel); border: 2px solid var(--fg); cursor: ew-resize; z-index: 2; touch-action: none; }
+.pmixtack:hover { border-color: var(--accent); }
+.pmixlabels { position: relative; height: 22px; margin-top: 4px; }
+.pmixpct { position: absolute; transform: translateX(-50%); font: 12px var(--mono); cursor: text; padding: 1px 4px; border-radius: 3px; white-space: nowrap; }
+.pmixpct:hover { background: var(--soft); outline: 1px dashed var(--line); }
+.pmixin { width: 64px; font: 12px var(--mono); padding: 1px 3px; border: 1px solid var(--accent); border-radius: 3px; background: var(--panel); }
+.pmixnote { font-size: 11.5px; margin: 6px 0 0; }
 .psec { margin: 10px 0 -4px; }
 .pside { overflow-y: auto; padding: 16px 14px; display: flex; flex-direction: column; gap: 14px; border-left: 1px solid var(--line); }
 .pside .card { padding: 12px 14px; }

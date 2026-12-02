@@ -31,6 +31,8 @@ class App:
         self.prober = None
         self.other_caches = {}           # CAD caches of projects exported without opening them (dir -> CadCache)
         self.export_lock = threading.Lock()
+        self.port, self.host = None, "127.0.0.1"   # set by serve(); the instance registry needs them
+        self.last_request = time.time()
         self._open(acc_path, params)
 
     def _open(self, acc_path, params=None):
@@ -82,6 +84,8 @@ class App:
             if self.job.get("state") == "running":
                 raise Conflict("a Geant4 job is running for this project: stop it or wait before opening another")
             self._open(acc_path)
+            if self.port:
+                projects.register_instance(self.port, self.path, self.host)
             m, sc = self.compile(self.read()[0])
             self.last_saved_model = m
             return sc
@@ -155,9 +159,10 @@ def start_job(app, kind, req):
         if kind == "replay":
             # one event of the last run, again, with all its trajectories: same seed, into <run>/replay_<EventID>
             m, sc = app.compile(text)
-            pkg, run_out = package.write_package(m, app.path, text)
+            run_out = package.output_dir(m, app.path)
             event = int(req["event"])
             seed, out, md = runner.replay_source(run_out, event)
+            pkg, _ = package.write_package(m, app.path, text, events=event, seed=seed)
             cmd = runner.command(pkg, None, 1, 0, None, None, None, False, seed, output=out, event=event)
             job.update(total=1, out=out, cmd=cmd, points=0, event=event, run_out=run_out, seed=seed)
             if md.get("source_sha256") != hashlib.sha256(text.encode()).hexdigest():
@@ -168,8 +173,10 @@ def start_job(app, kind, req):
                     os.remove(os.path.join(out, f))
         elif kind != "build":
             m, sc = app.compile(text)
-            pkg, out = package.write_package(m, app.path, text, need_beam=(kind == "run"))
             events = int(req.get("events") or (m.run or {}).get("events", 1000)) if kind == "run" else 0
+            pkg, out = package.write_package(m, app.path, text, need_beam=(kind == "run"), events=events or None)
+            if kind == "run" and len(m.beams) > 1:
+                package.copy_mixture_map(pkg, out)
             threads = int(req.get("threads") or (m.run or {}).get("threads", 1))
             points = int(req.get("overlaps") or (2000 if kind == "check" else 0))
             cmd = runner.command(pkg, events if kind == "run" else None, threads, points, req.get("overlap_tol"), None, None, kind == "check")
@@ -313,9 +320,52 @@ def project_action(app, req):
     path = req.get("path")
     if a == "details":
         return projects.details(path)
-    if a == "open":
+    if a == "open":                    # in this tab (this instance); refused when it is open in another instance
+        others = _open_elsewhere(app, path)
+        if others and not req.get("force"):
+            return {"already_open": others}
         app.switch(path)
         return {"ok": True, "path": app.path}
+    if a == "open-new":                # in a new tab: another instance of the GUI, on the next free port
+        p = os.path.abspath(path)
+        others = _open_elsewhere(app, p) + ([{"port": app.port, "url": None}] if p == app.path else [])
+        if others and not req.get("force"):
+            return {"already_open": others}
+        return {"ok": True, "url": spawn_instance(app, p)}
+    if a == "switch":                  # a fieldmap/field/beam on or off: written into the file directly (by design: see switches.py)
+        from . import switches
+        p = os.path.abspath(path)
+        with app.lock:
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+            new = switches.switch(text, int(req["line"]), bool(req["on"]), req.get("seen"))
+            _write_text(p, new)
+        return {"ok": True, "details": projects.details(p)}
+    if a == "beam-mix":                # Multi-Beam Mode: beams on/off with their shares (percent=), written directly
+        from . import switches
+        p = os.path.abspath(path)
+        states = {int(b["line"]): (bool(b["on"]), float(b["percent"]) if b.get("percent") not in (None, "") else None)
+                  for b in req.get("beams", [])}
+        seen = {int(k): v for k, v in (req.get("seen") or {}).items()}
+        with app.lock:
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+            _write_text(p, switches.set_beams(text, states, seen))
+        return {"ok": True, "details": projects.details(p)}
+    if a == "add":                     # a fieldmap or beam file, used where it is (a relative path), switched on
+        from . import switches
+        p = os.path.abspath(path)
+        f = os.path.abspath(req.get("file") or "")
+        kind = req.get("kind")
+        _check_input(kind, f)
+        keys = {k: req.get(k) for k in (("name", "scale", "position", "rotation", "interpolation") if kind == "fieldmap"
+                                         else ("position", "rotation", "first", "last", "scale"))}
+        with app.lock:
+            with open(p, encoding="utf-8") as fh:
+                text = fh.read()
+            new, line = switches.add(text, kind, p, f, **keys)
+            _write_text(p, new)
+        return {"ok": True, "line": line, "details": projects.details(p)}
     if a in ("pin", "archive", "trash"):
         R.set_flag(path, {"pin": "pinned", "archive": "archived", "trash": "trashed"}[a], bool(req.get("value", True)))
         return {"ok": True}
@@ -347,13 +397,89 @@ def project_action(app, req):
     if a == "remove-folder":
         R.remove_folder(req["folder"])
         return {"ok": True}
-    if a == "browse":
-        exts = tuple(e.lower() for e in (req.get("exts") or [".acc"]) if isinstance(e, str) and e.startswith("."))
+    if a == "browse":                  # exts: [".acc", ...]; ["*"]: every file
+        want = req.get("exts") or [".acc"]
+        exts = ("",) if "*" in want else tuple(e.lower() for e in want if isinstance(e, str) and e.startswith("."))
         return projects.browse(req.get("dir") or os.path.dirname(app.path), exts or (".acc",))
     if a == "import":           # a file on disk (not uploaded): copied into the new project; a .g4bl finds its .tess files
         q = {k: req.get(k) for k in ("folder", "name", "material", "units", "tol")}
         return import_project(app, q, None, 0, source=req.get("source"))
     raise ValueError("action: details, open, pin, archive, trash, forget, new, duplicate, rename, add-folder, remove-folder or browse")
+
+
+def _open_elsewhere(app, path):
+    p = os.path.abspath(path)
+    return [{"port": i["port"], "url": i["url"]} for i in projects.open_instances() if i["path"] == p and i["port"] != app.port]
+
+
+def _write_text(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _check_input(kind, f):
+    """a field map (its header) or a beam file (BLTrackFile lines) before it is added"""
+    if kind not in ("fieldmap", "beam"):
+        raise ValueError("kind: fieldmap or beam")
+    if not os.path.exists(f):
+        raise ValueError(f"{f} does not exist")
+    if kind == "fieldmap":
+        from . import fields
+        try:
+            fields.read_header(f)
+        except Exception as e:          # noqa: BLE001 (any reason it cannot be read is reported)
+            raise ValueError(f"{os.path.basename(f)} is not a field map Accelotl reads: {e}") from None
+        return
+    with open(f, errors="replace") as fh:
+        for line in fh:
+            w = line.split()
+            if not w or line.lstrip().startswith("#"):
+                continue
+            try:
+                vals = [float(x) for x in w]
+            except ValueError:
+                raise ValueError(f"{os.path.basename(f)}: not a beam file (BLTrackFile: x y z Px Py Pz t PDGid EventID TrackID ParentID Weight)") from None
+            if len(vals) < 12:
+                raise ValueError(f"{os.path.basename(f)}: {len(vals)} columns; a BLTrackFile line has 12 (or 15 with spin)")
+            return
+    raise ValueError(f"{os.path.basename(f)}: no particles in it")
+
+
+def _free_port(start):
+    import socket
+    taken = {i["port"] for i in projects.open_instances()}
+    for p in range(start, start + 200):
+        if p in taken:
+            continue
+        with socket.socket() as so:
+            try:
+                so.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("no free port for another GUI instance")
+
+
+def spawn_instance(app, path):
+    """another GUI instance for `path` on the next free port (it stops by itself after 30 idle minutes) -> its URL"""
+    import socket
+    port = _free_port((app.port or 8765) + 1)
+    os.makedirs(os.path.join(projects.home(), "open"), exist_ok=True)
+    log = open(os.path.join(projects.home(), "open", f"{port}.log"), "w")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = projects.REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    subprocess.Popen([sys.executable, "-m", "accelotl", "gui", path, "--no-browser", "--port", str(port), "--host", app.host,
+                      "--idle-exit", "1800"], cwd=projects.REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+    t = time.time()
+    while time.time() - t < 30:              # it listens before compiling: the page waits for the compile itself
+        with socket.socket() as so:
+            if so.connect_ex(("127.0.0.1", port)) == 0:
+                return f"http://{app.host if app.host != '0.0.0.0' else '127.0.0.1'}:{port}/"
+        time.sleep(0.2)
+    raise RuntimeError(f"the new instance did not start (see {log.name})")
 
 
 def import_project(app, q, stream, size, source=None):
@@ -402,7 +528,7 @@ def make_handler(app):
                 body = json.dumps(body).encode()
             elif isinstance(body, str):
                 body = body.encode()
-            gz = len(body) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "")
+            gz = len(body) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "") and not ctype.startswith("image/")
             if gz:
                 body = gzip.compress(body, 1)
             self.send_response(code)
@@ -418,6 +544,7 @@ def make_handler(app):
             self._send(code, {"error": msg})
 
         def do_GET(self):
+            app.last_request = time.time()
             u = urlparse(self.path)
             try:
                 if u.path in ("/", "/index.html"):
@@ -428,9 +555,11 @@ def make_handler(app):
                     p = os.path.normpath(os.path.join(UI_DIR, u.path[4:]))
                     if not p.startswith(UI_DIR + os.sep) or not os.path.isfile(p):
                         return self._err(404, "not found")
-                    ctype = {".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".txt": "text/plain"}.get(os.path.splitext(p)[1], "application/octet-stream")
+                    ext = os.path.splitext(p)[1]
+                    ctype = {".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".txt": "text/plain"}.get(ext)
+                    ctype = ctype + "; charset=utf-8" if ctype else {".png": "image/png", ".svg": "image/svg+xml"}.get(ext, "application/octet-stream")
                     with open(p, "rb") as f:
-                        return self._send(200, f.read(), ctype + "; charset=utf-8")
+                        return self._send(200, f.read(), ctype)
                 if u.path == "/api/state":
                     text, mtime = app.read()
                     m, sc = app.compile(text)
@@ -456,7 +585,12 @@ def make_handler(app):
                         imps.append({"id": imp["id"], "file": imp["file"], "changed": changed})
                     return self._send(200, {"mtime": mtime, "imports": imps})
                 if u.path == "/api/projects":
-                    return self._send(200, app.registry.listing(active=app.path))
+                    out = app.registry.listing(active=app.path)
+                    others = [i for i in projects.open_instances() if i["port"] != app.port]
+                    for p in out["projects"]:
+                        p["open_in"] = [{"port": i["port"], "url": i["url"]} for i in others if i["path"] == p["path"]]
+                    out["here"] = app.port
+                    return self._send(200, out)
                 if u.path == "/api/materials":
                     return self._send(200, {"nist": list(materials.nist().values())})
                 if u.path == "/api/download":
@@ -483,6 +617,7 @@ def make_handler(app):
                 return self._err(500, f"{type(e).__name__}: {e}")
 
         def do_POST(self):
+            app.last_request = time.time()
             if self.headers.get("X-Accelotl-Token") != app.token:
                 return self._err(403, "missing or wrong session token")
             try:
@@ -690,21 +825,49 @@ def open_browser(url):
     return None
 
 
-def serve(acc_path, host="127.0.0.1", port=8765, params=None, open_browser_=True):
+def serve(acc_path, host="127.0.0.1", port=8765, params=None, open_browser_=True, idle_exit=None):
+    """the GUI server for one project. It listens first (a browser opened meanwhile waits for the compile), registers
+    itself as a running instance (so a project open twice is noticed), and with idle_exit (seconds) stops when no page
+    has asked for anything that long and no Geant4 job runs (instances started by "Open in a new tab")."""
+    import signal
     app = App(acc_path, params)
-    print(f"accelotl: compiling {app.path} (the first STEP import can take a minute; it is cached afterwards)", flush=True)
-    t = time.time()
-    m, sc = app.compile(app.read()[0])
-    app.last_saved_model = m
-    errs = sum(1 for d in sc["diagnostics"] if d["severity"] == "error")
-    print(f"accelotl: {len(sc['placements'])} placements, {errs} errors, {time.time() - t:.1f}s", flush=True)
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
-    url = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{port}/"
-    how = open_browser(url) if open_browser_ else None
-    print(f"accelotl: the GUI is at {url}" + (f"  (opened in {how})" if how else
-          "  <- open this address in your browser (Chrome, Edge or Firefox; the 3D view needs WebGL)"), flush=True)
-    print("accelotl: Ctrl+C stops the server", flush=True)
+    app.port, app.host = port, host
     try:
+        httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    except OSError as e:
+        import errno
+        if e.errno != errno.EADDRINUSE:
+            raise
+        who = next((i for i in projects.open_instances() if i.get("port") == port), None)
+        raise SystemExit(f"accelotl: port {port} is in use, "
+                         + (f"by the GUI of {who['path']} ({who['url']}); " if who else "by another program; ")
+                         + f"choose another with --port, e.g. --port {_free_port(port + 1)}") from None
+    projects.register_instance(port, app.path, host)
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    try:
+        print(f"accelotl: compiling {app.path} (the first STEP import can take a minute; it is cached afterwards)", flush=True)
+        t = time.time()
+        m, sc = app.compile(app.read()[0])
+        app.last_saved_model = m
+        errs = sum(1 for d in sc["diagnostics"] if d["severity"] == "error")
+        print(f"accelotl: {len(sc['placements'])} placements, {errs} errors, {time.time() - t:.1f}s", flush=True)
+        url = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{port}/"
+        how = open_browser(url) if open_browser_ else None
+        print(f"accelotl: the GUI is at {url}" + (f"  (opened in {how})" if how else
+              "  <- open this address in your browser (Chrome, Edge or Firefox; the 3D view needs WebGL)"), flush=True)
+        print("accelotl: Ctrl+C stops the server", flush=True)
+        if idle_exit:
+            def watch():
+                while True:
+                    time.sleep(min(30, idle_exit / 4))
+                    if time.time() - app.last_request > idle_exit and app.job.get("state") != "running":
+                        print(f"accelotl: no page used this instance for {idle_exit / 60:g} minutes: stopping", flush=True)
+                        httpd.shutdown()
+                        return
+            threading.Thread(target=watch, daemon=True).start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\naccelotl: stopped")
+    finally:
+        projects.unregister_instance(port)
+        httpd.server_close()
