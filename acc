@@ -1,15 +1,74 @@
 #!/bin/sh
-# Accelotl launcher:  ./acc gui my.acc   (./acc -h lists the commands)
-# Machine-specific settings (which Python, where Geant4 is) can go into ./acc.local, e.g.
+# Accelotl launcher:  ./acc build   (once: sets everything up)   then   ./acc gui my.acc   (./acc -h lists the commands)
+#
+# Python: $ACCELOTL_PYTHON (if it works on this machine), else ./.venv, else python3 (3.11 or newer).
+# `./acc build` creates ./.venv with the packages of requirements.txt when there is none, finds Geant4 and builds the
+# runner. Nothing has to be configured; ./acc.local (not tracked) can override what is found, e.g.
 #   ACCELOTL_PYTHON=/path/to/venv/bin/python
 #   ACCELOTL_GEANT4_CONFIG=/path/to/geant4/bin/geant4-config
-# Python: $ACCELOTL_PYTHON, else ./.venv, else python3.
+#   ACCELOTL_HOME=/path/to/a/folder          (the project list; default ~/.config/accelotl)
+# Settings whose paths do not exist on this machine are ignored (a folder shared by a container and its host).
 here=$(cd "$(dirname "$0")" && pwd)
-[ -f "$here/acc.local" ] && . "$here/acc.local" && export ACCELOTL_PYTHON ACCELOTL_GEANT4_CONFIG ACCELOTL_ACCRUN ACCELOTL_CAD_COMMAND 2>/dev/null
-for py in "$ACCELOTL_PYTHON" "$here/.venv/bin/python" python3; do
-    if [ -n "$py" ] && command -v "$py" >/dev/null 2>&1; then
-        PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m accelotl "$@"
-    fi
+if [ -f "$here/acc.local" ]; then
+    . "$here/acc.local"
+    export ACCELOTL_PYTHON ACCELOTL_GEANT4_CONFIG ACCELOTL_ACCRUN ACCELOTL_HOME 2>/dev/null
+fi
+[ -n "$ACCELOTL_GEANT4_CONFIG" ] && [ ! -x "$ACCELOTL_GEANT4_CONFIG" ] && unset ACCELOTL_GEANT4_CONFIG
+[ -n "$ACCELOTL_ACCRUN" ] && [ ! -x "$ACCELOTL_ACCRUN" ] && unset ACCELOTL_ACCRUN
+
+ok_python() {   # runs, and is 3.11 or newer
+    [ -n "$1" ] && command -v "$1" >/dev/null 2>&1 && "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null
+}
+py=""
+for c in "$ACCELOTL_PYTHON" "$here/.venv/bin/python"; do
+    if ok_python "$c"; then py=$c; break; fi
 done
-echo "acc: no Python found (set ACCELOTL_PYTHON in acc.local)" >&2
-exit 1
+
+if [ "$1" = "build" ]; then
+    venv="$here/.venv"
+    if [ -z "$py" ]; then
+        base=""
+        for c in python3.13 python3.12 python3.11 python3; do
+            if ok_python "$c"; then base=$c; break; fi
+        done
+        if [ -z "$base" ]; then
+            echo "acc build: Accelotl needs Python 3.11 or newer (python3 is missing or older); install it and run ./acc build again" >&2
+            exit 1
+        fi
+        if [ -e "$venv" ]; then
+            echo "acc build: ./.venv exists but does not run here (made on another machine or with another Python?);" >&2
+            echo "  remove it (rm -rf .venv) and run ./acc build again, or set ACCELOTL_PYTHON in acc.local" >&2
+            exit 1
+        fi
+        echo "acc build: creating the Python environment ./.venv ($($base --version 2>&1))"
+        if ! "$base" -m venv "$venv" >/dev/null 2>&1; then
+            rm -rf "$venv"
+            echo "acc build: '$base -m venv' failed: Python's venv module is missing (Debian/Ubuntu: sudo apt install python3-venv)" >&2
+            exit 1
+        fi
+        py="$venv/bin/python"
+    fi
+    if ! "$py" -c 'import OCP' >/dev/null 2>&1; then
+        if [ "$py" = "$venv/bin/python" ]; then
+            echo "acc build: installing OpenCASCADE and cmake into ./.venv (requirements.txt; about 450 MB, a few minutes the first time)"
+            "$py" -m pip install --quiet --upgrade pip >/dev/null 2>&1
+            if ! "$py" -m pip install --quiet -r "$here/requirements.txt"; then
+                echo "acc build: installing requirements.txt failed (it needs internet access to pypi.org)" >&2
+                exit 1
+            fi
+        else
+            echo "acc build: note: $py has no OpenCASCADE (pip install -r requirements.txt into it for STEP, IGES and BREP)"
+        fi
+    fi
+fi
+
+if [ -z "$py" ]; then
+    for c in python3.13 python3.12 python3.11 python3; do
+        if ok_python "$c"; then py=$c; break; fi
+    done
+fi
+if [ -z "$py" ]; then
+    echo "acc: no Python 3.11 or newer found: run ./acc build (or set ACCELOTL_PYTHON in acc.local)" >&2
+    exit 1
+fi
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m accelotl "$@"

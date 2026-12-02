@@ -1,4 +1,4 @@
-"""Tests of the Geant4 runner (accrun). Skipped when runner/build/accrun is not built (./acc build).
+"""Tests of the Geant4 runner (accrun). Skipped when the runner is not built (./acc build).
 
 They check that Geant4 builds EXACTLY the model (rotations, positions, solid volumes, materials),
 that overlaps are found where they are planted, and that beam files are read as specified.

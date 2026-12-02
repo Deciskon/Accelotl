@@ -35,9 +35,24 @@ class ProjectError(ValueError):
     pass
 
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def in_container():
+    return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
 def home():
-    """Accelotl's own folder (the list, uploads); ACCELOTL_HOME, else ~/.config/accelotl"""
-    return os.environ.get("ACCELOTL_HOME") or os.path.join(os.path.expanduser("~"), ".config", "accelotl")
+    """Accelotl's own folder (the project list, the Geant4 found): $ACCELOTL_HOME; else, in a container (whose home
+    folder usually does not survive a rebuild), .accelotl/home in the Accelotl folder; else ~/.config/accelotl"""
+    if os.environ.get("ACCELOTL_HOME"):
+        return os.environ["ACCELOTL_HOME"]
+    if in_container():
+        return os.path.join(REPO, ".accelotl", "home")
+    return os.path.join(os.path.expanduser("~"), ".config", "accelotl")
+
+
+LEGACY_HOME = os.path.join(os.path.expanduser("~"), ".config", "accelotl")
 
 
 def check_name(name):
@@ -52,11 +67,19 @@ def check_name(name):
 
 class Registry:
     def __init__(self, path=None):
+        self.migrate = path is None                 # only the default list takes over one kept by earlier versions
         self.path = path or os.path.join(home(), "projects.json")
         self.lock = threading.RLock()
 
     # ---- storage (read-modify-write on every change: several GUI servers may share the file)
     def load(self):
+        legacy = os.path.join(LEGACY_HOME, "projects.json")
+        if self.migrate and not os.path.exists(self.path) and os.path.exists(legacy) and os.path.abspath(legacy) != os.path.abspath(self.path):
+            try:                                  # the list kept where earlier versions kept it: moved along once
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                shutil.copyfile(legacy, self.path)
+            except OSError:
+                pass
         try:
             with open(self.path, encoding="utf-8") as f:
                 d = json.load(f)

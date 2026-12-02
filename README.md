@@ -6,37 +6,45 @@ Status: CAD round trip, reviewed GUI editing, the Geant4 runner, electromagnetic
 
 ## Install
 
-Accelotl needs:
-- **Python ≥ 3.11.** OpenCASCADE is needed for the exact CAD formats (STEP, IGES, BREP) and exact measurements; without it, everything else still works (the mesh formats STL, 3MF, OBJ and PLY are read and written in pure Python).
-- **Geant4 11.x with `geant4-config` on `PATH`,** for the simulation.
-
 ```sh
-git clone git@github.com:Deciskon/Accelotl.git && cd Accelotl
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # OpenCASCADE (~450 MB) and cmake
-./acc build                                    # compiles the Geant4 runner against your Geant4
+git clone https://github.com/Deciskon/Accelotl.git && cd Accelotl
+./acc build
 ```
 
-The GUI is plain HTML/JS with three.js r128 included in `ui/vendor/`, so it has nothing to install and works offline. Machine-specific settings go into an untracked `acc.local` next to `acc`:
+That is all. `./acc build` sets everything up and tells you what it found:
+
+1. **Python:** it creates the environment `./.venv` (from Python 3.11 or newer) and installs `requirements.txt` into it: OpenCASCADE (about 450 MB, for the exact CAD formats and measurements) and cmake. This needs internet access the first time.
+2. **Geant4:** it finds your Geant4 11.x installation: `geant4-config` on `PATH`, `$G4INSTALL`, or the usual places (`/opt`, `/usr/local`, your home folder); the newest if there are several.
+3. **The runner:** it compiles `accrun`, the Geant4 program behind Accelotl, against that Geant4 (into `runner/build/`, one build per Geant4 installation).
+
+What you need beforehand: **Python ≥ 3.11** with its `venv` module (on Debian/Ubuntu: `sudo apt install python3-venv`), **Geant4 11.x** with its data sets, and a C++ compiler. Without Geant4, everything except simulating works. The GUI is plain HTML/JS with three.js included (`ui/vendor/`): nothing to install, works offline.
+
+**Optional: `acc.local`.** You don't need this file. If Accelotl picks the wrong Python or Geant4, or you want the project list somewhere else, create `acc.local` next to `acc` (it is not tracked by git) with any of:
 
 ```sh
-ACCELOTL_PYTHON=/path/to/venv/bin/python                 # if not ./.venv
-ACCELOTL_GEANT4_CONFIG=/path/to/geant4/bin/geant4-config # if geant4-config is not on PATH
-ACCELOTL_HOME=/path/to/a/persistent/folder               # optional: where the project list is kept (default ~/.config/accelotl)
+ACCELOTL_PYTHON=/path/to/venv/bin/python                 # instead of ./.venv
+ACCELOTL_GEANT4_CONFIG=/path/to/geant4/bin/geant4-config # instead of the Geant4 found
+ACCELOTL_HOME=/path/to/a/folder                          # where the project list is kept (default: ~/.config/accelotl;
+                                                         # in a container: .accelotl/home in this folder)
 ```
+
+Settings whose paths don't exist on the current machine are ignored, so one Accelotl folder can be shared by a container and its host.
 
 ## Quick start
 
 ```sh
-./acc example demo                 # a demo project: a synthetic CAD assembly + demo.acc
-./acc gui demo/demo.acc            # the GUI: open http://127.0.0.1:8765 (./acc gui alone: the project opened last)
-./acc run demo/demo.acc            # simulate (no GUI): demo/results/demo/DetectorOutput.root
-./acc run demo/demo.acc --check    # build the geometry in Geant4 and look for overlaps
-./acc compile demo/demo.acc --parts
-./acc export demo/demo.acc --format step     # or iges, brep, stl, 3mf, obj, ply, gdml, g4bl
-./acc convert beamline.g4bl                    # a G4beamline input -> beamline.acc (+ beamline_geometry.gdml)
+./acc gui examples/demo/demo.acc         # the GUI, at http://127.0.0.1:8765 (./acc gui alone: the project opened last)
+./acc run examples/demo/demo.acc         # simulate (no GUI): examples/demo/results/demo/DetectorOutput.root
+./acc run examples/demo/demo.acc --check # build the geometry in Geant4 and look for overlaps
+./acc compile examples/demo/demo.acc --parts
+./acc export examples/demo/demo.acc --format step   # or iges, brep, stl, 3mf, obj, ply, gdml (--root), g4bl
+./acc convert beamline.g4bl              # a G4beamline input -> beamline.acc (+ beamline_geometry.gdml)
+./acc example mydemo                     # a fresh copy of the demo in ./mydemo
 ```
 
-`examples/minimal/minimal.acc` is the smallest complete simulation, with no CAD. The first STEP import meshes every solid. Results are cached in `.accelotl/cache/` next to the `.acc` file, so later compiles take about a second.
+`examples/demo/demo.acc` imports a small synthetic CAD assembly (`demo.step`) and adds primitives, detectors and a beam; `examples/minimal/minimal.acc` is the smallest complete simulation, with no CAD. The first CAD import meshes every solid; results are cached in `.accelotl/cache/` next to the `.acc` file, so later compiles take about a second.
+
+**Opening the GUI.** `./acc gui` prints the address and opens it in **your default browser**: from WSL, Windows' default browser; in a VS Code terminal (also in a dev container), your normal browser through VS Code; on a Linux desktop, the one `xdg-open` uses; on macOS, the default. It never starts a browser that merely happens to be installed (inside WSL or a container that would often be one without working 3D graphics). If no browser opens, or you used `--no-browser`, **open http://127.0.0.1:8765 yourself** in Chrome, Edge or Firefox; the 3D view needs WebGL.
 
 ## The three tabs
 

@@ -1,0 +1,20 @@
+# Accelotl demo: a synthetic CAD assembly (demo.step) plus primitives, detectors and a beam.
+#   ./acc gui demo.acc        ./acc run demo.acc        ./acc run demo.acc --check
+param tol=0.01
+
+world material=G4_Galactic
+
+# the CAD assembly: every part gets a material (the STEP file carries none)
+# (the six bolts go through the downstream flange, which has no holes: "Check geometry" finds these 6 overlaps)
+import demo.step name=demo tol=$tol mode=auto material=G4_Al
+  override demo/bolt* material=G4_STAINLESS-STEEL
+  override demo/flange* material=G4_Cu
+
+material Scint density=1.032 elements=C:9,H:10
+part screen box size=80,80,2 material=Scint position=0,0,140 sensitive=edep
+virtualdetector entrance tubs rOut=60 length=0.01 position=0,0,-80
+virtualdetector exit tubs rOut=60 length=0.01 position=0,0,160
+
+beam particle=mu+ momentum=28 position=0,0,-120 direction=0,0,1
+physics FTFP_BERT
+run events=1000 threads=2 seed=1 tracks=20

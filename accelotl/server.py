@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 import secrets
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -639,23 +641,69 @@ def make_handler(app):
     return H
 
 
-def serve(acc_path, host="127.0.0.1", port=8765, params=None, open_browser=True):
+def _wsl():
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        with open("/proc/version") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
+def open_browser(url):
+    """Open the GUI in the user's OWN default browser, never in one that merely happens to be installed (Python's
+    webbrowser picks e.g. Firefox ESR inside WSL or a container, often without working WebGL). Tried in order:
+    VS Code's browser helper ($BROWSER in VS Code terminals, also in dev containers: the host's browser), Windows'
+    default browser from WSL, macOS `open`, a $BROWSER the user set, `xdg-open` on a Linux desktop (not in a
+    container). -> a description of what opened it, or None (the address is printed instead)"""
+    import shutil as sh
+    from .projects import in_container
+    env = os.environ
+    b = env.get("BROWSER", "")
+
+    def run(args, cwd=None):
+        try:
+            subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+            return True
+        except OSError:
+            return False
+    if b and "/helpers/browser" in b and run([b, url]):
+        return "your default browser (through VS Code)"
+    if _wsl():
+        if sh.which("wslview") and run(["wslview", url]):
+            return "your Windows default browser"
+        cmd = sh.which("cmd.exe") or ("/mnt/c/Windows/System32/cmd.exe" if os.path.exists("/mnt/c/Windows/System32/cmd.exe") else None)
+        if cmd and run([cmd, "/c", "start", "", url], cwd="/mnt/c" if os.path.isdir("/mnt/c") else None):
+            return "your Windows default browser"
+        return None                              # never a Linux browser inside WSL
+    if sys.platform == "darwin" and run(["open", url]):
+        return "your default browser"
+    if b and not in_container():
+        if run(b.split(os.pathsep)[0].split() + [url]):
+            return f"$BROWSER ({b})"
+    if in_container():
+        return None                              # a browser inside the container is not the user's
+    if (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")) and sh.which("xdg-open") and run(["xdg-open", url]):
+        return "your default browser"
+    return None
+
+
+def serve(acc_path, host="127.0.0.1", port=8765, params=None, open_browser_=True):
     app = App(acc_path, params)
-    print(f"accelotl: compiling {app.path} (the first STEP import can take a minute; it is cached afterwards)")
+    print(f"accelotl: compiling {app.path} (the first STEP import can take a minute; it is cached afterwards)", flush=True)
     t = time.time()
     m, sc = app.compile(app.read()[0])
     app.last_saved_model = m
     errs = sum(1 for d in sc["diagnostics"] if d["severity"] == "error")
-    print(f"accelotl: {len(sc['placements'])} placements, {errs} errors, {time.time() - t:.1f}s")
+    print(f"accelotl: {len(sc['placements'])} placements, {errs} errors, {time.time() - t:.1f}s", flush=True)
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     url = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{port}/"
-    print(f"accelotl: open {url}  (as an app window on Windows: msedge --app={url}; Ctrl+C stops the server)")
-    if open_browser:
-        try:
-            import webbrowser
-            webbrowser.open(url)
-        except Exception:
-            pass
+    how = open_browser(url) if open_browser_ else None
+    print(f"accelotl: the GUI is at {url}" + (f"  (opened in {how})" if how else
+          "  <- open this address in your browser (Chrome, Edge or Firefox; the 3D view needs WebGL)"), flush=True)
+    print("accelotl: Ctrl+C stops the server", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

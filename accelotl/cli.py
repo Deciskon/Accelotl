@@ -30,7 +30,7 @@ def main(argv=None):
     g.add_argument("--no-browser", action="store_true")
     x = sub.add_parser("example", help="write a demo project (synthetic CAD assembly + .acc) into DIR")
     x.add_argument("dir")
-    b = sub.add_parser("build", help="build the Geant4 runner (runner/ -> runner/build/accrun)")
+    b = sub.add_parser("build", help="set everything up: the Python environment (./acc does it), Geant4 (found), the runner")
     r = sub.add_parser("run", help="simulate a .acc file with Geant4 (accrun)")
     r.add_argument("file"); r.add_argument("params", nargs="*")
     r.add_argument("--events", type=int, help="override run events=")
@@ -97,9 +97,25 @@ def main(argv=None):
         return 0
 
     if a.cmd == "build":
-        from . import runner
+        from . import cad, projects, runner
+        print(f"acc build: Python {sys.version.split()[0]} ({sys.executable})" +
+              ("" if cad.ocp_available() else "; OpenCASCADE missing: STEP, IGES, BREP and exact measurements are off"))
+        found = runner.find_geant4()
+        if not found:
+            print("acc build: Geant4 not found (no geant4-config on PATH, in $G4INSTALL, /opt, /usr/local or your home folder).\n"
+                  "  Install Geant4 11.x (with its data sets), or put its location into acc.local:\n"
+                  "    ACCELOTL_GEANT4_CONFIG=/path/to/geant4/bin/geant4-config\n"
+                  "  Everything but simulating works without it: ./acc gui examples/demo/demo.acc")
+            return 1
+        cfg = runner.geant4_config()
+        others = [c for v, c in found if os.path.realpath(c) != os.path.realpath(cfg)]
+        print(f"acc build: Geant4 {'.'.join(map(str, runner._g4_version(cfg) or ()))} ({cfg})" +
+              (f"; also found: {', '.join(others)} (choose with ACCELOTL_GEANT4_CONFIG in acc.local)" if others else ""))
+        print("acc build: compiling the runner (a minute the first time)...", flush=True)
         exe = runner.build()
-        print(f"built {exe}")
+        print(f"acc build: built {exe}")
+        print(f"acc build: the project list is kept in {projects.home()}")
+        print("acc build: ready. Try:  ./acc gui examples/demo/demo.acc   (the GUI opens at http://127.0.0.1:8765)")
         return 0
 
     from . import compiler

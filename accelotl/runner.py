@@ -13,11 +13,89 @@ RUNNER_SRC = os.path.join(ROOT, "runner")
 RUNNER_BUILD = os.path.join(RUNNER_SRC, "build")
 
 
-def geant4_config():
+# where Geant4 installations usually are (geant4-config is in their bin/); searched when it is not on PATH
+GEANT4_GLOBS = ["/opt/*/bin", "/opt/*/*/bin", "/opt/*/*/*/bin", "/usr/local/bin", "/usr/local/*/bin", "/usr/local/*/*/bin",
+                "/usr/bin", "~/*/bin", "~/*/*/bin", "~/*/*/*/bin", "~/*/*/*/*/bin", "/cvmfs/geant4.cern.ch/geant4/*/*/bin"]
+
+
+def _g4_version(cfg):
+    try:
+        out = subprocess.run([cfg, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+        return tuple(int(x) for x in re.findall(r"\d+", out)[:3]) or (0,)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def find_geant4():
+    """every Geant4 installation found (geant4-config files), newest first: $ACCELOTL_GEANT4_CONFIG, then PATH,
+    $G4INSTALL / $Geant4_DIR, then the usual places (/opt, /usr/local, the home folder up to four levels)"""
+    cands = [os.environ.get("ACCELOTL_GEANT4_CONFIG"), shutil.which("geant4-config")]
+    if os.environ.get("G4INSTALL"):
+        cands.append(os.path.join(os.environ["G4INSTALL"], "bin", "geant4-config"))
+    if os.environ.get("Geant4_DIR"):                      # <prefix>/lib/cmake/Geant4
+        cands.append(os.path.join(os.environ["Geant4_DIR"], "..", "..", "..", "bin", "geant4-config"))
+    for g in GEANT4_GLOBS:
+        cands += sorted(glob.glob(os.path.join(os.path.expanduser(g), "geant4-config")))
+    seen, out = set(), []
+    for c in cands:
+        if not c or not os.path.isfile(c) or not os.access(c, os.X_OK):
+            continue
+        r = os.path.realpath(c)
+        if r in seen:
+            continue
+        seen.add(r)
+        v = _g4_version(c)
+        if v is not None:
+            out.append((v, os.path.abspath(c)))
+    first = [x for x in out if x[1] == os.path.abspath(os.environ.get("ACCELOTL_GEANT4_CONFIG") or "-")]
+    rest = sorted((x for x in out if x not in first), key=lambda x: x[0], reverse=True)
+    return first + rest
+
+
+def _cache_file():
+    from .projects import home
+    return os.path.join(home(), "geant4-config")
+
+
+def geant4_config(search=True):
+    """the geant4-config to use: $ACCELOTL_GEANT4_CONFIG (if it exists on this machine), PATH, the one found before
+    (cached in Accelotl's home folder), else the newest one found by searching (cached)"""
     for c in (os.environ.get("ACCELOTL_GEANT4_CONFIG"), shutil.which("geant4-config")):
         if c and os.path.exists(c):
             return c
-    return None
+    try:
+        with open(_cache_file()) as f:
+            c = f.read().strip()
+        if c and os.path.exists(c):
+            return c
+    except OSError:
+        pass
+    if not search:
+        return None
+    found = find_geant4()
+    if not found:
+        return None
+    try:
+        os.makedirs(os.path.dirname(_cache_file()), exist_ok=True)
+        with open(_cache_file(), "w") as f:
+            f.write(found[0][1] + "\n")
+    except OSError:
+        pass
+    return found[0][1]
+
+
+def geant4_prefix(cfg=None):
+    cfg = cfg or geant4_config()
+    return os.path.dirname(os.path.dirname(os.path.realpath(cfg))) if cfg else None
+
+
+def build_dir(cfg=None):
+    """runner/build/<Geant4 installation>: one build per Geant4, so a folder shared by two machines (a container and
+    its host) keeps a working runner for each"""
+    prefix = geant4_prefix(cfg)
+    if prefix is None:
+        return RUNNER_BUILD
+    return os.path.join(RUNNER_BUILD, re.sub(r"[^A-Za-z0-9]+", "_", prefix).strip("_") or "geant4")
 
 
 def geant4_env():
@@ -38,8 +116,15 @@ def geant4_env():
 
 
 def accrun_path():
-    p = os.environ.get("ACCELOTL_ACCRUN") or os.path.join(RUNNER_BUILD, "accrun")
-    return p if os.path.exists(p) else None
+    """$ACCELOTL_ACCRUN, else the runner built for this machine's Geant4 (runner/build/<installation>/accrun), else one
+    built before builds were kept per installation (runner/build/accrun)"""
+    if os.environ.get("ACCELOTL_ACCRUN"):
+        p = os.environ["ACCELOTL_ACCRUN"]
+        return p if os.path.exists(p) else None
+    for p in (os.path.join(build_dir(), "accrun"), os.path.join(RUNNER_BUILD, "accrun")):
+        if os.path.exists(p):
+            return p
+    return None
 
 
 def build(jobs=None, log=print):
@@ -49,14 +134,27 @@ def build(jobs=None, log=print):
     cmake = venv_cmake if os.path.exists(venv_cmake) else shutil.which("cmake")
     if not cmake:
         raise RuntimeError("cmake not found (pip install cmake)")
-    args = [cmake, "-S", RUNNER_SRC, "-B", RUNNER_BUILD]
     cfg = geant4_config()
-    if cfg:
-        args.append(f"-DGeant4_DIR={os.path.dirname(os.path.dirname(os.path.realpath(cfg)))}/lib/cmake/Geant4")
-    for cmd in (args, [cmake, "--build", RUNNER_BUILD, "-j", str(jobs or os.cpu_count() or 4)]):
+    if not cfg:
+        raise RuntimeError("Geant4 not found: no geant4-config on PATH, in $G4INSTALL or in the usual places (/opt, /usr/local, "
+                           "your home folder). Install Geant4 11.x, or set ACCELOTL_GEANT4_CONFIG=/path/to/bin/geant4-config in acc.local")
+    bdir = build_dir(cfg)
+    cache = os.path.join(bdir, "CMakeCache.txt")
+    if os.path.exists(cache):                     # made for this source folder? (a folder shared with another machine)
+        with open(cache, errors="replace") as f:
+            home = next((l.split("=", 1)[1].strip() for l in f if l.startswith("CMAKE_HOME_DIRECTORY")), RUNNER_SRC)
+        if os.path.realpath(home) != os.path.realpath(RUNNER_SRC):
+            shutil.rmtree(bdir, ignore_errors=True)
+    args = [cmake, "-S", RUNNER_SRC, "-B", bdir, f"-DGeant4_DIR={geant4_prefix(cfg)}/lib/cmake/Geant4"]
+    for cmd in (args, [cmake, "--build", bdir, "-j", str(jobs or os.cpu_count() or 4)]):
         p = subprocess.run(cmd, capture_output=True, text=True)
+        block = False                              # a CMake message: its indented lines belong to it
         for line in (p.stdout + p.stderr).splitlines():
-            if re.search(r"warning|error|accrun:|Built target", line, re.I):
+            if block and line.startswith("  ") and line.strip():
+                log(line)
+                continue
+            block = bool(re.match(r"CMake (Warning|Error)", line))
+            if block or re.search(r"warning|error|accrun:|Built target", line, re.I):
                 log(line)
         if p.returncode:
             raise RuntimeError(f"{' '.join(cmd[:2])} failed")

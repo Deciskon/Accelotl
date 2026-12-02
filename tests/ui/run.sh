@@ -21,7 +21,9 @@ ACC
 [ -f "$work/demo/demo.step" ] || "$root/acc" example "$work/demo" > /dev/null     # the CAD fixture
 write_fixture
 # no Onshape keys and a private HOME: the Onshape buttons can only report that (never a real request)
-mkdir -p "$work/home"; rm -f "$work/home/.config/accelotl/projects.json"       # a fresh project list
+# a private HOME and project list (ACCELOTL_HOME: inside a container the default list is next to the repository)
+export ACCELOTL_HOME="$work/home/.config/accelotl"
+mkdir -p "$work/home"; rm -f "$ACCELOTL_HOME/projects.json"       # a fresh project list
 env -u ACCELOTL_ONSHAPE_ACCESS_KEY -u ACCELOTL_ONSHAPE_SECRET_KEY HOME="$work/home" "$root/acc" gui "$work/t.acc" --no-browser --port "$port" > "$work/server.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null' EXIT
@@ -43,8 +45,8 @@ for t in review_flow selection_measure edit_mode projects; do
 done
 kill $server 2>/dev/null; wait $server 2>/dev/null || true
 
-# the Geant4 panel (needs runner/build/accrun): a small geometry with a planted 1 mm overlap
-if [ -x "$root/runner/build/accrun" ]; then
+# the Geant4 panel (needs the runner: ./acc build): a small geometry with a planted 1 mm overlap
+if [ -n "$(ls "$root"/runner/build/*/accrun "$root"/runner/build/accrun 2>/dev/null)" ]; then
     mkdir -p "$work/run"
     # a small field map: B = (0, 0, 0.1 + 0.001 x) T on a 3x3x3 grid, -50..50 mm
     { echo "Grid Output Min: [-50mm -50mm -50mm] Max: [50mm 50mm 50mm] Grid Size: [50mm 50mm 50mm]"
@@ -67,6 +69,6 @@ ACC
     i=0; until curl -s -o /dev/null "http://127.0.0.1:$port/"; do i=$((i+1)); [ $i -gt 60 ] && { echo "server did not start"; exit 1; }; sleep 1; done
     echo "== run_panel"; node "$here/run_panel.test.js" "http://127.0.0.1:$port" "$root/ui" < /dev/null || status=1
 else
-    echo "== run_panel skipped: runner/build/accrun is not built (./acc build)"
+    echo "== run_panel skipped: the runner is not built (./acc build)"
 fi
 exit $status
