@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/accelotl-logo.png" alt="Accelotl logo" width="440"></p>
+<p align="center"><img src="docs/accelotl-logo.png" alt="Accelotl logo" width="110"></p>
 
 # Accelotl
 
