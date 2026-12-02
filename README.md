@@ -1,12 +1,12 @@
-<p align="center"><img src="docs/accelotl-logo.png" alt="Accelotl logo" width="110"></p>
+<p align="center"><img src="docs/accelotl-logo.png" alt="Accelotl logo" width="220"></p>
 
 # Accelotl
 
 A CAD-aware jacket around Geant4. One text file (`.acc`) describes an experiment: CAD imports (STEP, IGES, BREP, STL, 3MF, OBJ, PLY), primitive solids, materials, beam, detectors and run settings. A desktop-style GUI shows the geometry in 3D: select, hide, isolate, section, measure on the exact CAD geometry, move and rotate parts, assign materials. Every GUI change becomes a **reviewed edit of the text**, shown Before/After with the changed lines highlighted and kept as a whole or one change at a time. A generic Geant4 program (`accrun`) then simulates exactly the geometry the GUI shows, so CAD model and simulation cannot silently drift apart.
 
-Working today: the CAD round trip, reviewed GUI editing, the Geant4 runner, electromagnetic field maps (3D and radial, B and E, pulsed), per-event triggers (fields switched on by a detector hit, with a veto), spin tracking with an optional EDM term, and mixtures of several beams. Groups moving from an existing Geant4 application can import its geometry as GDML (optional; it is simulated exactly as the application builds it).
+Working today: the CAD round trip, reviewed GUI editing, the Geant4 runner, electromagnetic field maps (3D and radial, B and E, pulsed), per-event triggers (fields switched on by a detector hit, with a veto), spin tracking with an optional EDM term, and mixtures of several beams. Groups moving from an existing Geant4 application can import its geometry as GDML.
 
-**User manual: [Accelotl-Manual.pdf](Accelotl-Manual.pdf)** contains all the details and information on using Accelotl, in depth, from the first installation (no Geant4 or G4beamline experience needed) to the complete `.acc` language, the GUI and the command line.
+**User manual: [Accelotl-Manual.pdf](Accelotl-Manual.pdf)** contains all the details and information on using Accelotl including the complete `.acc` language, the GUI and the command line.
 
 ## Install
 
