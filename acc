@@ -11,7 +11,7 @@
 here=$(cd "$(dirname "$0")" && pwd)
 if [ -f "$here/acc.local" ]; then
     . "$here/acc.local"
-    export ACCELOTL_PYTHON ACCELOTL_GEANT4_CONFIG ACCELOTL_ACCRUN ACCELOTL_HOME 2>/dev/null
+    export ACCELOTL_PYTHON ACCELOTL_GEANT4_CONFIG ACCELOTL_ACCRUN ACCELOTL_HOME ACCELOTL_MESH_WORKERS 2>/dev/null
 fi
 [ -n "$ACCELOTL_GEANT4_CONFIG" ] && [ ! -x "$ACCELOTL_GEANT4_CONFIG" ] && unset ACCELOTL_GEANT4_CONFIG
 [ -n "$ACCELOTL_ACCRUN" ] && [ ! -x "$ACCELOTL_ACCRUN" ] && unset ACCELOTL_ACCRUN

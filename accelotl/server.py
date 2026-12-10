@@ -33,6 +33,7 @@ class App:
         self.export_lock = threading.Lock()
         self.port, self.host = None, "127.0.0.1"   # set by serve(); the instance registry needs them
         self.last_request = time.time()
+        self.fresh_imports = set()       # projects just made from a CAD file, whose material types are asked next
         self._open(acc_path, params)
 
     def _open(self, acc_path, params=None):
@@ -404,7 +405,9 @@ def project_action(app, req):
     if a == "import":           # a file on disk (not uploaded): copied into the new project; a .g4bl finds its .tess files
         q = {k: req.get(k) for k in ("folder", "name", "material", "units", "tol")}
         return import_project(app, q, None, 0, source=req.get("source"))
-    raise ValueError("action: details, open, pin, archive, trash, forget, new, duplicate, rename, add-folder, remove-folder or browse")
+    if a == "assign-materials":  # {path, decisions}: the material types of a project just made from a CAD file
+        return assign_materials(app, req)
+    raise ValueError("action: details, open, pin, archive, trash, forget, new, duplicate, rename, add-folder, remove-folder, browse, import or assign-materials")
 
 
 def _open_elsewhere(app, path):
@@ -502,9 +505,20 @@ def import_project(app, q, stream, size, source=None):
             m = compiler.compile_text(text, p, None, cache)
             imp = m.imports[0] if m.imports else None
     app.registry.opened(p)
+    out = _import_report(p, cad_path, text, m, conv)
+    fmt_ = out["format"]
+    if conv is None and fmt_ in projects.MATERIAL_FORMATS and m.imports:   # the material types, asked next (one by one)
+        from . import cadmaterials
+        out["material_groups"] = cadmaterials.import_groups(m, m.imports[0]["id"], materials.nist())
+        app.fresh_imports.add(p)
+    return out
+
+
+def _import_report(p, cad_path, text, m, conv=None):
+    """what the Projects tab shows for a project made from a file: its accuracy, errors and warnings"""
     sc = compiler.scene(m, os.path.basename(p), p)
     keep = ("id", "file", "format", "parts", "exact", "ntri", "worst_deviation", "tol", "tol_misses", "not_watertight",
-            "max_dvol_pct", "max_brep_tolerance", "size", "read_seconds")
+            "max_dvol_pct", "max_brep_tolerance", "size", "read_seconds", "file_materials")
     out = {"path": p, "cad": cad_path, "text": text, "format": projects.IMPORT_FORMATS.get(os.path.splitext(cad_path)[1].lower())}
     if conv is not None:            # G4beamline: what the conversion made, and what it could not convert
         out["conversion"] = {"parts": conv["parts"], "statements": conv["native"], "gdml": conv["gdml"] and os.path.basename(conv["gdml"]),
@@ -514,6 +528,29 @@ def import_project(app, q, stream, size, source=None):
                 "errors": [d.message for d in m.diagnostics if d.severity == "error"][:8],
                 "warnings": [d.message for d in m.diagnostics if d.severity == "warning"][:8]})
     return out
+
+
+def assign_materials(app, req):
+    """the material types of a project JUST made from a CAD file, as chosen one by one: written into its new .acc file
+    (like the import itself; later changes to any project are reviewed edits)"""
+    from . import cadmaterials, edits
+    p = os.path.abspath(req.get("path") or "")
+    if p not in app.fresh_imports:
+        raise ValueError("materials are written directly only right after an import; otherwise use the CAD files table")
+    with open(p, encoding="utf-8") as f:
+        text = f.read()
+    stmts, _ = __import__("accelotl.syntax", fromlist=["x"]).parse(text)
+    imp = next((s for s in stmts if s.command == "import"), None)
+    if imp is None:
+        raise ValueError("the project has no import")
+    iid = edits._import_id(imp, {})
+    new, _labels = edits.apply_ops(text, cadmaterials.import_ops(iid, req.get("decisions") or []), {}, {})
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(new)
+    app.fresh_imports.discard(p)
+    m = compiler.compile_text(new, p, None, compiler.CadCache(os.path.join(os.path.dirname(p), ".accelotl", "cache")))
+    cad_path = os.path.join(os.path.dirname(p), *(m.imports[0]["file"].split("/"))) if m.imports else p
+    return _import_report(p, cad_path, new, m)
 
 
 def make_handler(app):
@@ -754,16 +791,60 @@ def make_handler(app):
                         return self._err(400, "what: status, materials or volumes")
                     except onshape.OnshapeError as e:
                         return self._err(400, str(e))
+                if u == "/api/cad-materials":  # {import}: its material types; {import, decisions}: the edits for them
+                    from . import cadmaterials
+                    if "decisions" in req:            # new_import: the `import` line of a dropped file, not in the file yet
+                        try:
+                            return self._send(200, {"ops": cadmaterials.import_ops(req["import"], req["decisions"], req.get("new_import"))})
+                        except ValueError as e:
+                            return self._err(400, str(e))
+                    text, _ = app.read()
+                    m, _sc = app.compile(text)
+                    try:
+                        return self._send(200, {"groups": cadmaterials.import_groups(m, req["import"], materials.nist())})
+                    except ValueError as e:
+                        return self._err(400, str(e))
+                if u == "/api/cad-file-materials":   # {file, name}: the material types of a dropped file (not imported yet)
+                    from . import cadmaterials
+                    path = os.path.normpath(os.path.join(app.dir, req.get("file") or ""))
+                    if not path.startswith(app.dir + os.sep) or not os.path.isfile(path):
+                        return self._err(400, "no such file next to the .acc file")
+                    fmt_ = compiler.IMPORT_FORMATS.get(os.path.splitext(path)[1].lower())
+                    text, _ = app.read()
+                    m, _sc = app.compile(text)
+                    return self._send(200, {"groups": cadmaterials.file_groups(path, fmt_, app.cache, materials.nist(), m.materials,
+                                                                               req.get("name") or "import")})
+                if u == "/api/export-materials":     # {path?}: the Geant4 materials a CAD export writes, with CAD names
+                    from . import cadmaterials
+                    path = os.path.abspath(req["path"]) if req.get("path") else app.path
+                    if path == app.path:
+                        text, _ = app.read()
+                        m, _sc = app.compile(text)
+                    else:
+                        if not app.known_project(path):
+                            return self._err(403, "not a project in the list")
+                        with app.export_lock:
+                            m = app.compile_other(path)
+                    return self._send(200, {"groups": cadmaterials.export_groups(m, materials.nist())})
                 if u == "/api/export":        # {format, text} (the open project) or {format, path} (any project); root: ROOT-compatible GDML
                     path = os.path.abspath(req["path"]) if req.get("path") else app.path
                     root = bool(req.get("root"))
+                    names = req.get("materials")      # STEP: Geant4 material -> CAD name, or "" for no material in the file
+
+                    def mats(m):
+                        if req["format"] != "step" or names is None:
+                            return None
+                        from . import cadmaterials
+                        return cadmaterials.export_materials(m, materials.nist(), names)
                     if path == app.path:
                         m, sc = app.compile(req.get("text") or app.read()[0])
-                        out = exports.export(m, app.dir, os.path.splitext(os.path.basename(app.path))[0], req["format"], root=root)
+                        out = exports.export(m, app.dir, os.path.splitext(os.path.basename(app.path))[0], req["format"], root=root,
+                                             materials=mats(m))
                     else:
                         with app.export_lock:
                             m = app.compile_other(path)
-                            out = exports.export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], req["format"], root=root)
+                            out = exports.export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], req["format"],
+                                                 root=root, materials=mats(m))
                     return self._send(200, dict(out, project=path))
                 return self._err(404, "not found")
             except Conflict as e:

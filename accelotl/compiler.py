@@ -7,6 +7,7 @@ for CAD parts the import and the part path), which is what GUI edits use.
 """
 import base64
 import fnmatch
+import json
 import math
 import os
 import time
@@ -29,12 +30,16 @@ BREP_FORMATS = {".step": "step", ".stp": "step", ".igs": "iges", ".iges": "iges"
 MESH_FORMATS = {".stl": "stl", ".3mf": "3mf", ".obj": "obj", ".ply": "ply"}
 IMPORT_FORMATS = dict(BREP_FORMATS, **MESH_FORMATS, **{".gdml": "gdml"})
 IMPORT_KEYS = {"name", "tol", "angtol", "mode", "material", "color", "position", "rotation", "units", "sha", "cad", "cadv", "sensitive", "stepmax"}
-OVERRIDE_KEYS = {"material", "color", "mode", "tol", "angtol", "offset", "rotate", "enabled", "sensitive", "stepmax"}
+OVERRIDE_KEYS = {"material", "color", "mode", "tol", "angtol", "offset", "rotate", "enabled", "sensitive", "stepmax",
+                 "cadmaterial"}    # cadmaterial="Steel": only the parts the CAD file says are made of that material
 SENSITIVE = ("none", "edep", "virtual")    # virtual: every crossing is recorded (VirtualOutput), as for virtualdetector
 MODES = ("auto", "exact", "mesh")
 DEFAULT_TOL = 0.01           # mm
 DEFAULT_ANGTOL = 20.0        # deg
 CACHE_VERSION = 4
+CHECKS_VERSION = 1           # bump when cad.recognize / brep_tolerance / brep_bounds change (their results are cached)
+PARALLEL_MIN = 8             # missing meshes before worker processes are worth starting (meshpool)
+SHOWN_TOL = 0.1              # mm: parts excluded from the simulation are only shown, meshed at least this coarsely
 
 
 class CompileError(Exception):
@@ -52,6 +57,8 @@ class CadCache:
         self.meshes = {}     # key -> (Mesh, report)
         self.recognized = {}
         self.tolerances = {}
+        self.bounds = {}
+        self.checks = {}     # B-rep digest -> per-part check results (also on disk)
 
     def read(self, path, fmt_, scale):
         st = os.stat(path)
@@ -85,48 +92,104 @@ class CadCache:
         self.files[key] = entry
         return entry
 
-    def mesh(self, digest, solid, tol, angtol):
-        """-> (simulation Mesh, report, display Mesh or None). STEP solids are keyed by their own B-rep (content),
-        the others by the file digest and their key in the file."""
-        import json
+    @staticmethod
+    def _key(digest, solid, tol, angtol, shown=False):
+        """STEP solids are keyed by their own B-rep (content), the others by the file digest and their key in the file;
+        a display-only mesh (a part excluded from the simulation) by the same plus '-shown'"""
         content = getattr(solid, "content", None)
         key = (f"v{CACHE_VERSION}-c{content[:32]}-{tol:g}-{angtol:g}" if content else
                f"v{CACHE_VERSION}-{digest[:16]}-{solid.shape_key.replace(':', '_').replace('#', '_')}-{tol:g}-{angtol:g}")
-        if key in self.meshes:
-            return self.meshes[key]
-        if self.cache_dir:
-            mp, rp, vp = (os.path.join(self.cache_dir, key + s) for s in (".mesh", ".json", ".view.mesh"))
-            if os.path.exists(mp) and os.path.exists(rp):
-                with open(rp) as f:
-                    rep = json.load(f)
-                view = cad.load_mesh(vp) if os.path.exists(vp) else None
-                self.meshes[key] = (cad.load_mesh(mp), rep, view)
-                return self.meshes[key]
-        t = time.time()
-        mesh, rep, view = cad.tessellate(solid.shape, tol, angtol)
-        rep["seconds"] = time.time() - t
-        rep["brep_volume"] = cad.brep_volume(solid.shape)
-        rep["mesh_volume"] = mesh.volume()
-        self.meshes[key] = (mesh, rep, view)
-        if self.cache_dir:
-            os.makedirs(self.cache_dir, exist_ok=True)
-            cad.save_mesh(mp, mesh)
-            if view is not None:
-                cad.save_mesh(vp, view)
-            with open(rp, "w") as f:
-                json.dump(rep, f)
+        return key + "-shown" if shown else key
+
+    def _result(self, key, compute):
+        if key not in self.meshes:
+            hit = cad.load_result(self.cache_dir, key) if self.cache_dir else None
+            if hit is None:
+                hit = compute()
+                if self.cache_dir:
+                    cad.save_result(self.cache_dir, key, *hit)
+            self.meshes[key] = hit
         return self.meshes[key]
+
+    def mesh(self, digest, solid, tol, angtol):
+        """-> (simulation Mesh, report, display Mesh or None)"""
+        return self._result(self._key(digest, solid, tol, angtol), lambda: cad.mesh_result(solid.shape, tol, angtol))
+
+    def shown(self, digest, solid, tol, angtol):
+        """the mesh of a part excluded from the simulation, only to be looked at -> (Mesh, report)"""
+        mesh, rep, _ = self._result(self._key(digest, solid, tol, angtol, True), lambda: cad.display_result(solid.shape, tol, angtol))
+        return mesh, rep
+
+    def prefetch(self, jobs):
+        """jobs: [(digest, solid, tol, angtol, shown)] = the meshes an import is about to ask for. When enough of them
+        are not in the cache yet, they are made several at once in worker processes (meshpool), and the import
+        then finds them in the cache. Only a speed-up: results are the same functions' on the same shapes."""
+        from . import meshpool
+        if not self.cache_dir or not meshpool.available():
+            return 0
+        todo, seen = [], set()
+        for digest, solid, tol, angtol, shown in jobs:
+            key = self._key(digest, solid, tol, angtol, shown)
+            if key in seen or key in self.meshes or os.path.exists(os.path.join(self.cache_dir, key + ".json")):
+                continue
+            seen.add(key)
+            todo.append((key, solid.shape, tol, angtol, shown))
+        if len(todo) < PARALLEL_MIN:
+            return 0
+        todo.sort(key=lambda j: -cad.face_count(j[1]))          # the largest first: they take longest
+        return meshpool.run(todo, self.cache_dir)
+
+    # results of the per-part checks, cached on disk by the part's B-rep digest (plain numbers: JSON keeps floats
+    # exactly). The STEP file itself is read again each time: a B-rep saved and read back is not bit-identical.
+    def _check(self, solid, name, compute):
+        content = getattr(solid, "content", None)
+        if not content:
+            return compute()
+        d = self.checks.get(content)
+        p = os.path.join(self.cache_dir, f"checks-v{CHECKS_VERSION}-c{content[:32]}.json") if self.cache_dir else None
+        if d is None:
+            d = {}
+            if p and os.path.exists(p):
+                try:
+                    with open(p) as f:
+                        d = json.load(f)
+                except (OSError, ValueError):
+                    d = {}
+            self.checks[content] = d
+        if name not in d:
+            d[name] = compute()
+            if p:
+                os.makedirs(self.cache_dir, exist_ok=True)
+                tmp = f"{p}.{os.getpid()}.tmp"
+                with open(tmp, "w") as f:
+                    json.dump(d, f)
+                os.replace(tmp, p)
+        return d[name]
 
     def brep_tolerance(self, digest, solid):
         key = getattr(solid, "content", None) or (digest, solid.shape_key)
         if key not in self.tolerances:
-            self.tolerances[key] = cad.brep_tolerance(solid.shape)
+            self.tolerances[key] = self._check(solid, "brep_tolerance", lambda: cad.brep_tolerance(solid.shape))
         return self.tolerances[key]
+
+    def brep_bounds(self, digest, solid):
+        key = getattr(solid, "content", None) or (digest, solid.shape_key)
+        if key not in self.bounds:
+            self.bounds[key] = self._check(solid, "brep_bounds", lambda: cad.brep_bounds(solid.shape))
+        return list(self.bounds[key])
 
     def recognize(self, digest, solid):
         key = getattr(solid, "content", None) or (digest, solid.shape_key)
         if key not in self.recognized:
-            self.recognized[key] = cad.recognize(solid.shape)
+            def compute():
+                prim = cad.recognize(solid.shape)
+                if prim is not None:
+                    prim = dict(prim, frame={"R": list(prim["frame"].R), "t": list(prim["frame"].t)})
+                return prim
+            prim = self._check(solid, "recognize", compute)
+            if prim is not None:
+                prim = dict(prim, frame=Transform(prim["frame"]["R"], prim["frame"]["t"]))
+            self.recognized[key] = prim
         return self.recognized[key]
 
 
@@ -386,9 +449,15 @@ def compile_text(text, path, params=None, cache=None):
         by_line = {}
         for p in missing:
             by_line.setdefault(p.line, []).append(p.id)
+        named = {p.id for p in missing if p.cad and p.cad.get("file_material")}
         for line, ids in by_line.items():
             more = f" and {len(ids) - 3} more" if len(ids) > 3 else ""
-            m.diagnostics.append(Diagnostic("error", line, 1, f"no material for {', '.join(ids[:3])}{more} (set material=, or Ctrl+Shift+Click in the GUI)", 200))
+            hint = ""
+            if any(i in named for i in ids):
+                n = sum(1 for i in ids if i in named)
+                hint = (f"; the CAD file names materials for {n} of them: Projects tab → CAD files → "
+                        f"\"materials in the file\" (or ./acc materials FILE.acc) proposes Geant4 materials")
+            m.diagnostics.append(Diagnostic("error", line, 1, f"no material for {', '.join(ids[:3])}{more} (set material=, or Ctrl+Shift+Click in the GUI){hint}", 200))
     if not materials.is_known(m.world["material"], m.materials):
         m.diagnostics.append(Diagnostic("error", m.world["line"] or 1, 1, f"unknown world material '{m.world['material']}'", 200))
     _world_box(m)
@@ -842,7 +911,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
            "pin_ok": pin_ok, "line": st.line, "tol": tol, "angtol": angtol, "mode": mode, "mtime": mtime, "size": size,
            "read_seconds": secs, "cad": _text(st, "cad", m), "cadv": _text(st, "cadv", m), "transform": T_imp.as_dict(), "parts": 0,
            "ntri": 0, "worst_deviation": 0.0, "tol_misses": 0, "not_watertight": 0, "exact": 0, "max_dvol_pct": 0.0,
-           "max_brep_tolerance": 0.0, "coarse_cad": 0}
+           "max_brep_tolerance": 0.0, "coarse_cad": 0, "file_materials": 0}
     m.imports.append(imp)
     default_mat = _text(st, "material", m)
     default_color = None
@@ -853,17 +922,11 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
 
     meshfile = fmt_ in MESH_FORMATS.values()
     solids = data
+    if not meshfile:
+        _prefetch_meshes(solids, iname, overrides, m, cache, digest, tol, angtol, mode)
     for sol in solids:
         pid = iname + "/" + "/".join(sol.path) if sol.path else iname
-        # overrides, in file order (later ones win)
-        o = {}
-        for ost in overrides:
-            pat = expr.substitute(ost.positional[0].value, m.params)
-            if pat == pid or fnmatch.fnmatchcase(pid, pat):
-                ost._used = True
-                for a in ost.args:
-                    if a.key:
-                        o[a.key] = (a, ost)
+        o = _cad_overrides(sol, pid, overrides, m)
         def ov(key, default=None):
             return expr.substitute(o[key][0].value, m.params) if key in o else default
         try:
@@ -918,7 +981,7 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
                 rep = {"mode": "exact", "type": prim["kind"], "brep_volume": prim["volume"], "deviation": 0.0, "tol_met": True,
                        "volume": prim["volume"], "bounds_local": primitive_measures(sd)["bounds_local"],
                        "note": "recognised as an exact Geant4 primitive (volume and bounds checked against the B-rep)"}
-            else:
+            elif enabled:
                 mesh, mrep, view = cache.mesh(digest, sol, ptol, pang)
                 solid_key = f"{iname}:{digest[:12]}:{sol.shape_key}:{ptol:g}:{pang:g}"
                 if solid_key not in m.solids:
@@ -927,7 +990,15 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
                 m.solids[solid_key]["_mesh"] = mesh
                 m.solids[solid_key]["_shape"] = sol.shape
                 rep = dict(mrep, mode="mesh", type="tessellated")
-            bl = cad.brep_bounds(sol.shape)
+            else:              # excluded from the simulation: only shown, so OCCT's mesh as it comes (not measured)
+                view, vrep = cache.shown(digest, sol, max(ptol, SHOWN_TOL), pang)
+                solid_key = f"{iname}:{digest[:12]}:{sol.shape_key}:{ptol:g}:{pang:g}:shown"
+                if solid_key not in m.solids:
+                    m.solids[solid_key] = _mesh_solid(view)
+                    m.solids[solid_key]["display_only"] = True
+                m.solids[solid_key]["_shape"] = sol.shape
+                rep = dict(vrep, mode="mesh", type="tessellated")
+            bl = cache.brep_bounds(digest, sol)
             pivot_local = _bounds_centre(bl)
             if rep["mode"] == "mesh":
                 rep.update(volume=rep.get("brep_volume"), bounds_local=bl)
@@ -963,8 +1034,11 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
                  "cad_transform": C.as_dict(), "import_transform": T_imp.as_dict(), "local_frame": T_local.as_dict(),
                  "pivot": list(pivot), "pivot_global": list(T_imp.apply(pivot)),
                  "offset": offset_txt, "rotate": rotate_txt, "deviates": deviates,
-                 "mode": pmode, "tol": ptol, "enabled_override": "enabled" in o}))
+                 "mode": pmode, "tol": ptol, "enabled_override": "enabled" in o,
+                 "file_material": getattr(sol, "material", None)}))
         imp["parts"] += 1
+        if getattr(sol, "material", None):
+            imp["file_materials"] += 1
         bt = rep.get("brep_tolerance")
         if bt is not None:
             imp["max_brep_tolerance"] = max(imp["max_brep_tolerance"], bt)
@@ -972,19 +1046,60 @@ def _import(st, m, base, cache, overrides, names_seen, diag, num, vec, transform
                 imp["coarse_cad"] += 1
         if rep["mode"] == "exact":
             imp["exact"] += 1
-        else:
+        elif not rep.get("display_only"):        # (a part only shown is not simulated: its mesh is not measured)
             imp["ntri"] += rep.get("ntri", 0)
             imp["worst_deviation"] = max(imp["worst_deviation"], rep.get("deviation", 0.0))
             imp["tol_misses"] += 0 if rep.get("tol_met", True) else 1
             imp["not_watertight"] += 0 if rep.get("watertight", True) else 1
             if dv is not None:
                 imp["max_dvol_pct"] = max(imp["max_dvol_pct"], abs(dv))
-        if rep["mode"] == "mesh" and not rep.get("tol_met", True):
+        if rep["mode"] == "mesh" and not rep.get("display_only") and not rep.get("tol_met", True):
             m.diagnostics.append(Diagnostic("warning", st.line, 1,
                 f"'{pid}': measured deviation {rep['deviation']:.4f} mm exceeds tol {ptol:g} mm ({rep.get('worst_surface')} surface; OCCT cannot refine it further)", 200))
-        if rep["mode"] == "mesh" and not rep.get("watertight", True):
+        if rep["mode"] == "mesh" and not rep.get("display_only") and not rep.get("watertight", True):
             m.diagnostics.append(Diagnostic("warning", st.line, 1,
                 f"'{pid}': the mesh is not watertight; Geant4 navigation in it may be unreliable", 200))
+
+
+def _cad_overrides(sol, pid, overrides, m):
+    """the override arguments that apply to one CAD part: key -> (argument, statement); later lines win"""
+    o = {}
+    fm = getattr(sol, "material", None)
+    for ost in overrides:
+        pat = expr.substitute(ost.positional[0].value, m.params)
+        if pat == pid or fnmatch.fnmatchcase(pid, pat):
+            sel = ost.get("cadmaterial")
+            if sel is not None and (fm is None or fm["name"] != expr.substitute(sel.value, m.params).strip()):
+                continue                  # a part the file says is made of another material (or of none)
+            ost._used = True
+            for a in ost.args:
+                if a.key and a.key != "cadmaterial":
+                    o[a.key] = (a, ost)
+    return o
+
+
+def _prefetch_meshes(solids, iname, overrides, m, cache, digest, tol, angtol, mode):
+    """The meshes _import is about to ask for, made ahead and several at once (CadCache.prefetch); _import then finds
+    them in the cache. Decided as _import decides; a part this gets wrong only costs time (_import meshes it)."""
+    def ov(o, key):
+        return expr.substitute(o[key][0].value, m.params)
+    jobs = []
+    for sol in solids:
+        pid = iname + "/" + "/".join(sol.path) if sol.path else iname
+        o = _cad_overrides(sol, pid, overrides, m)
+        try:
+            ptol = expr.evaluate(ov(o, "tol"), m.params) if "tol" in o else tol
+            pang = expr.evaluate(ov(o, "angtol"), m.params) if "angtol" in o else angtol
+            enabled = expr.evaluate(ov(o, "enabled"), m.params) != 0 if "enabled" in o else True
+        except ExprError:
+            continue
+        pmode = ov(o, "mode") if "mode" in o else mode
+        if pmode not in MODES:
+            pmode = mode
+        if pmode == "exact" or (pmode == "auto" and cache.recognize(digest, sol) is not None):
+            continue
+        jobs.append((digest, sol, ptol, pang, False) if enabled else (digest, sol, max(ptol, SHOWN_TOL), pang, True))
+    cache.prefetch(jobs)
 
 
 class _LazySolid:
@@ -1007,6 +1122,8 @@ def _overrides_for(pid, overrides, m):
     for ost in overrides:
         pat = expr.substitute(ost.positional[0].value, m.params)
         if pat == pid or fnmatch.fnmatchcase(pid, pat):
+            if ost.get("cadmaterial") is not None:
+                continue                      # GDML volumes have their own materials, none named by a CAD file
             ost._used = True
             for a in ost.args:
                 if a.key:
@@ -1285,6 +1402,11 @@ def describe(p, m):
         else:
             dims = f"{len(s['z'])} z planes, z {_num(s['z'][0])}…{_num(s['z'][-1])} mm"
         lines.append(f"exact {r['type']} · {dims}" + (" · recognised from CAD" if p.cad else ""))
+    elif r.get("display_only"):
+        lines.append(f"shown only · {r.get('ntri', 0)} triangles, not measured: excluded from the simulation "
+                     f"(meshed at tol {p.cad['tol']:g} mm and measured when it is switched on)")
+        if r.get("brep_tolerance") is not None:
+            lines.append(f"CAD file tolerance (B-rep): {r['brep_tolerance']:.4f} mm")
     else:
         tol_txt = "" if r.get("type") in MESH_FORMATS.values() else f" (tol {r['tol']:g})"
         dev = r.get("deviation")

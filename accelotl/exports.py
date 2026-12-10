@@ -85,7 +85,7 @@ def _brep_items(model, notes):
     return items
 
 
-def export(model, base_dir, stem, fmt_, root=False):
+def export(model, base_dir, stem, fmt_, root=False, materials=None):
     out_dir = os.path.join(base_dir, "exports")
     os.makedirs(out_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -109,6 +109,11 @@ def export(model, base_dir, stem, fmt_, root=False):
         return {"file": name, "path": path, "triangles": n, "parts": len(items), "notes": notes}
     if fmt_ in ("step", "iges", "brep"):
         items = _brep_items(model, notes)
+        if fmt_ == "step" and materials:      # part id -> {"name", "density" (g/cm^3)}: the CAD file's materials
+            for it in items:
+                it["material"] = materials.get(it["name"])
+            n = sum(1 for it in items if it.get("material"))
+            notes.append(f"{n} of {len(items)} parts written with a material name and density")
         {"step": cad.write_step, "iges": cad.write_iges, "brep": cad.write_brep}[fmt_](path, items)
         if fmt_ == "brep":
             notes.append("BREP has no part names: the parts are the solids of one compound, in the order of the model")

@@ -1,0 +1,4 @@
+# binary files: never diffed as text, merged or given converted line endings (the PDF has no NUL bytes,
+# so git would otherwise take it for text)
+*.pdf binary
+*.png binary

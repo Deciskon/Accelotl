@@ -53,9 +53,14 @@ def main(argv=None):
     o.add_argument("what", choices=("status", "materials", "volumes"))
     o.add_argument("file"); o.add_argument("params", nargs="*")
     o.add_argument("--import", dest="imp", metavar="NAME", help="the import to check (default: the first with an Onshape link)")
+    mt = sub.add_parser("materials", help="the materials a STEP file names for its parts, proposed as Geant4 materials")
+    mt.add_argument("file"); mt.add_argument("params", nargs="*")
+    mt.add_argument("--import", dest="imp", metavar="NAME", help="the import to show (default: every import that names materials)")
     e = sub.add_parser("export", help="export the geometry as it will be simulated")
     e.add_argument("file"); e.add_argument("params", nargs="*")
     e.add_argument("--format", choices=("step", "iges", "brep", "stl", "3mf", "obj", "ply", "gdml", "g4bl"), required=True)
+    e.add_argument("--no-materials", action="store_true", help="STEP: no material names and densities in the file "
+                   "(by default every Geant4 material is written under a CAD name: Aluminium for G4_Al, ...)")
     e.add_argument("--root", action="store_true", help="GDML: ROOT-compatible (Geant4 solids ROOT cannot read written as the same shapes made of others)")
     v = sub.add_parser("convert", help="convert a G4beamline input (.g4bl) to an .acc project")
     v.add_argument("file"); v.add_argument("--out", help="the folder to write NAME.acc into (default: next to the .g4bl file)")
@@ -202,9 +207,48 @@ def main(argv=None):
         except onshape.OnshapeError as e:
             sys.exit(f"onshape: {e}")
         return 0
+    if a.cmd == "materials":
+        from . import cadmaterials, materials, syntax as _syntax
+        imps = [a.imp] if a.imp else [i["id"] for i in m.imports if i.get("file_materials")]
+        if not imps:
+            print("no import names materials in its file (STEP files may give a part a material name and density; these do not)")
+            return 0
+        nist = materials.nist()
+        for imp in imps:
+            try:
+                gs = cadmaterials.import_groups(m, imp, nist)
+            except ValueError as e:
+                sys.exit(f"materials: {e}")
+            named = [g for g in gs if g["name"] is not None]
+            print(f"import {imp}: {len(named)} material type{'' if len(named) == 1 else 's'} named in the file "
+                  f"({sum(g['count'] for g in gs)} parts)")
+            rows = [(g["name"] or "(none)", f"{g['density_kg_m3']:.6g}" if g["density_kg_m3"] else "—", str(g["count"]),
+                     g["proposal"] or "—", g["note"]) for g in gs]
+            w = [max(len(r[k]) for r in rows + [("in the file", "kg/m³", "parts", "proposed", "")]) for k in range(4)]
+            print(f"  {'in the file':{w[0]}s}  {'kg/m³':>{w[1]}s}  {'parts':>{w[2]}s}  {'proposed':{w[3]}s}  note")
+            for r in rows:
+                print(f"  {r[0]:{w[0]}s}  {r[1]:>{w[1]}s}  {r[2]:>{w[2]}s}  {r[3]:{w[3]}s}  {r[4]}")
+            defines, lines = [], []
+            for g in named:
+                if g["proposal"]:
+                    if g["define"] and g["define"] not in defines:
+                        defines.append(g["define"])
+                    lines.append(f"override {imp}/* cadmaterial={_syntax.quote(g['name'])} material={g['proposal']}")
+            if lines:
+                print("  as .acc lines, every proposal accepted (the GUI asks type by type):")
+                print("\n".join("    " + ln for ln in defines + lines))
+        return 0
     if a.cmd == "export":
         from .exports import export
-        out = export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], a.format, root=a.root)
+        mats = None
+        if a.format == "step" and not a.no_materials:     # every Geant4 material under its proposed CAD name
+            from . import cadmaterials, materials
+            nist = materials.nist()
+            mats = cadmaterials.export_materials(m, nist)
+            for g in cadmaterials.export_groups(m, nist):
+                d = f"{g['density_kg_m3']:.6g} kg/m³" if g["density_kg_m3"] is not None else "no density"
+                print(f"  {g['material']:28s} -> {g['cad_name']:28s} {d:>16s}  {g['count']} part{'' if g['count'] == 1 else 's'}")
+        out = export(m, os.path.dirname(path), os.path.splitext(os.path.basename(path))[0], a.format, root=a.root, materials=mats)
         print(f"wrote {out['path']}")
         for n in out["notes"]:
             print("  note:", n)

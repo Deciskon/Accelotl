@@ -10,6 +10,8 @@ Operations (from the GUI, JSON):
   {"op": "unset", "target": <placement id>, "key": k}
   {"op": "move",  "target": <placement id>, "rotation": [9], "position": [3]}   # new global transform
   {"op": "set_import", "target": <import id>, "key": k, "value": "text"}
+  {"op": "cad_material", "import": <import id>, "cadmaterial": "Steel", "material": "G4_Fe"}   (all parts the CAD
+                                                                     file says are of that material: one override line)
   {"op": "define_material", "name": N, "line": "material N density=... elements=..."}
   {"op": "add_part",       "name": N, "line": "part N box size=... material=... position=..."}
   {"op": "remove_part",    "target": <part name>}                        # a part/virtualdetector statement
@@ -207,6 +209,22 @@ def apply_op(text, op, scene_index, params):
             text = set_value(text, st, "name", op["target"])
         return text[:a.vstart] + syntax.quote(op["value"]) + text[a.vend:], \
             op.get("label") or f"{op['target']}: new CAD file {a.value} → {op['value']}"
+    if kind == "cad_material":               # every part the CAD file says is made of <cadmaterial>: one override line
+        st = _find(stmts, "import", op["import"], params)
+        if st is None:
+            raise EditError(f"import '{op['import']}' not found")
+        iid, name, mat = _import_id(st, params), op["cadmaterial"].strip(), op["material"]
+        if '"' in name:
+            raise EditError(f"the CAD material name {name!r} has a double quote, which an .acc file cannot hold: set these parts by hand")
+        label = op.get("label") or f"{iid}: parts made of {name} (in the CAD file) → {mat}"
+        mine = [s for s in stmts if s.command == "override" and s.positional and s.positional[0].value == iid + "/*"
+                and s.get("cadmaterial") is not None]
+        for s in mine:                       # this material has a line already: change its material
+            if s.get("cadmaterial").value.strip() == name:
+                return set_value(text, s, "material", mat), label
+        # right after the import (and its other material lines): a broad rule, so overrides of single parts still win
+        line = f"  override {iid}/* cadmaterial={syntax.quote(name)} material={mat}"
+        return insert_after(text, mine[-1] if mine else st, line), label
     if kind == "set_import":
         st = _find(stmts, "import", op["target"], params)
         if st is None:
@@ -286,10 +304,10 @@ def _set_override(text, p, key, value, params):
 
 
 def _dedupe(ops):
-    """The last operation per (op, target, key, name) wins; move replaces earlier moves."""
+    """The last operation per (op, target, key, name, import, cadmaterial) wins; move replaces earlier moves."""
     out, index = [], {}
     for op in ops:
-        k = (op.get("op"), op.get("target"), op.get("key"), op.get("name"))
+        k = (op.get("op"), op.get("target"), op.get("key"), op.get("name"), op.get("import"), op.get("cadmaterial"))
         if k in index:
             out[index[k]] = None
         index[k] = len(out)

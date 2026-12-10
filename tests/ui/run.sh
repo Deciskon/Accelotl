@@ -41,6 +41,10 @@ mkdir -p "$work/projects/inputs"                             # a field map and t
   for x in -50 0 50; do for y in -50 0 50; do for z in -50 0 50; do echo "$x $y $z 0 0 0.1"; done; done; done; } > "$work/projects/inputs/map.fld"
 printf '#BLTrackFile\n0 0 -50 0 0 28 0 -13 1 1 0 1\n' > "$work/projects/inputs/b1.txt"
 printf '0 0 -40 0 0 28 0 -13 1 1 0 1\n' > "$work/projects/inputs/b2.txt"
+# a STEP file that names materials, made by Accelotl's own export: two aluminium parts and a copper one
+mkdir -p "$work/matsrc"; rm -rf "$work/matsrc/exports"
+printf 'world material=G4_Galactic\npart al1 box size=10,10,10 material=G4_Al\npart al2 box size=10,10,10 material=G4_Al position=20,0,0\npart cu1 tubs rOut=5 length=10 material=G4_Cu position=40,0,0\n' > "$work/matsrc/m.acc"
+"$root/acc" export "$work/matsrc/m.acc" --format step > /dev/null && cp "$work/matsrc"/exports/m-*.step "$work/projects/inputs/mats.step"
 rm -rf "$work/g4src"; mkdir -p "$work/g4src/parts"           # a G4beamline input with a .tess file next to it
 printf 'v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n' > "$work/g4src/parts/tet.tess"
 printf 'physics QGSP_BERT\ntubs Pipe innerRadius=10 outerRadius=12 length=100 material=Al\ntessellatedsolid Tet file=parts/tet.tess material=Cu\nbox B width=1 height=1 length=1 material=Cu\nplace Pipe z=0\nplace Tet x=50 z=0\nplace B x=30 z=0\n' > "$work/g4src/model.g4bl"

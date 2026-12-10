@@ -163,13 +163,14 @@ def write_stl(path, meshes_world, name="accelotl"):
 class CadSolid:
     """One solid of a STEP file, placed in the file's (assembly) frame."""
 
-    def __init__(self, path, name, shape, transform, color, shape_key):
+    def __init__(self, path, name, shape, transform, color, shape_key, material=None):
         self.path = path              # list of sanitized instance names
         self.name = name              # product name of the leaf
         self.shape = shape            # TopoDS_Shape without location
         self.transform = transform    # file frame <- shape frame
         self.color = color            # (r, g, b) or None
         self.shape_key = shape_key    # identical keys = identical geometry (instances)
+        self.material = material      # the material the file names for it: {"name", "density" (g/cm3), "note"} or None
 
 
 def _sanitize(name):
@@ -278,7 +279,7 @@ def _read_xcaf(path, kind):
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TDocStd import TDocStd_Document
     from OCP.TCollection import TCollection_ExtendedString
-    from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool, XCAFDoc_ColorType
+    from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool, XCAFDoc_ColorType, XCAFDoc_ColorTool
     from OCP.TDF import TDF_Label, TDF_Tool
     from OCP.OCP.collections import Sequence_TDF_Label
     from OCP.TDataStd import TDataStd_Name
@@ -307,17 +308,23 @@ def _read_xcaf(path, kind):
     loose, lb, nloose = TopoDS_Compound(), BRep_Builder(), [0]
     lb.MakeCompound(loose)
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-    colors = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
     warnings, solids = [], []
+    mats, mentions = ({}, False)
+    if kind == "step":                # materials the file names (read from its text: see cadmaterials)
+        from . import cadmaterials
+        mats, mentions = cadmaterials.read_step(path)
 
     def name_of(label):
         attr = TDataStd_Name()
         return attr.Get().ToExtString() if label.FindAttribute(TDataStd_Name.GetID_s(), attr) else ""
 
-    def color_of(shape):
+    def color_of(label):
+        """the colour set on this label (a part, or one instance of it). Read from the label itself: asking the
+        colour tool with the label's SHAPE makes it search every component of every assembly for that shape, once per
+        part, i.e. a time growing with the square of the part count (16,736 parts: 205 s instead of 0.4 s)."""
         c = Quantity_Color()
         for t in (XCAFDoc_ColorType.XCAFDoc_ColorSurf, XCAFDoc_ColorType.XCAFDoc_ColorGen):
-            if colors.GetColor(shape, t, c):
+            if XCAFDoc_ColorTool.GetColor_s(label, t, c):
                 return (c.Red(), c.Green(), c.Blue())
         return None
 
@@ -334,23 +341,24 @@ def _read_xcaf(path, kind):
             k += 1
         names.add(f"{n}~{k}"); return f"{n}~{k}"
 
-    def walk(label, path, T, inherited_color, siblings):
+    def walk(label, path, T, inherited_color, siblings, inherited_mat=None):
         if XCAFDoc_ShapeTool.IsReference_s(label):
             ref = TDF_Label()
             XCAFDoc_ShapeTool.GetReferredShape_s(label, ref)
             loc = XCAFDoc_ShapeTool.GetLocation_s(label)
             inst = unique(siblings, _sanitize(name_of(label) or name_of(ref)))
-            c = color_of(XCAFDoc_ShapeTool.GetShape_s(label)) or inherited_color
-            walk(ref, path + [inst], T @ _trsf_to_transform(loc.Transformation()), c, None)
+            c = color_of(label) or inherited_color
+            walk(ref, path + [inst], T @ _trsf_to_transform(loc.Transformation()), c, None, inherited_mat)
             return
         shape = XCAFDoc_ShapeTool.GetShape_s(label)
-        color = color_of(shape) or inherited_color
+        color = color_of(label) or inherited_color
+        mat = mats.get(name_of(label)) or inherited_mat       # a part's own material, else its assembly's
         if XCAFDoc_ShapeTool.IsAssembly_s(label):
             comps = Sequence_TDF_Label()
             XCAFDoc_ShapeTool.GetComponents_s(label, comps, False)
             names = set()
             for i in range(1, comps.Length() + 1):
-                walk(comps.Value(i), path, T, color, names)
+                walk(comps.Value(i), path, T, color, names, mat)
             return
         own = _trsf_to_transform(shape.Location().Transformation())
         base = shape.Located(TopLoc_Location())
@@ -379,7 +387,7 @@ def _read_xcaf(path, kind):
                 p.append(unique(names, f"solid{k + 1}"))
             sub_own = _trsf_to_transform(sol.Location().Transformation())
             solids.append(CadSolid(p, leafname, sol.Located(TopLoc_Location()), T @ own @ sub_own,
-                                   color, f"{key}#{k}"))
+                                   color, f"{key}#{k}", mat))
 
     free = Sequence_TDF_Label()
     tool.GetFreeShapes(free)
@@ -391,6 +399,9 @@ def _read_xcaf(path, kind):
             walk(lab, [], Transform(), None, top)
         else:
             walk(lab, [unique(top, _sanitize(name_of(lab)))], Transform(), None, None)
+    if mentions and not any(s_.material for s_ in solids):
+        warnings.append("the file speaks of materials, but none could be read or matched to its parts "
+                        "(an unusual way of writing them?): set the materials in Accelotl")
     if nloose[0]:
         sewn, open_ = _sew_solids(loose)
         for k, sol in enumerate(sewn):
@@ -430,6 +441,16 @@ def _free_form(shape):
     return False
 
 
+def face_count(shape):
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    n, e = 0, TopExp_Explorer(shape, TopAbs_FACE)
+    while e.More():
+        n += 1
+        e.Next()
+    return n
+
+
 def brep_tolerance(shape):
     """The largest vertex/edge tolerance stored in the B-rep (mm): how far the file's own
     edges may lie from its surfaces. STEP exports from CAD tools can carry 0.01 mm or more;
@@ -466,26 +487,96 @@ def _split_faces(shape, max_deg):
     return res if BRepCheck_Analyzer(res).IsValid() else None
 
 
-def _mesh_once(shape, lin, ang_deg):
-    """Mesh, extract and MEASURE: -> (points, tris, measured_dev, worst_type, occt_dev, missing)."""
+_SAMPLES = ((1 / 3, 1 / 3, 1 / 3), (0.5, 0.5, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5))   # centroid, edge midpoints
+BOUND_MARGIN = 1e-6     # mm: samples whose bound is within this of the worst distance found are projected too
+OCCT_THREADS = True     # OCCT meshes a part's faces in parallel threads; off in the forked mesh workers (meshpool)
+
+
+def _sample(A, B, C, k):
+    from OCP.gp import gp_Pnt
+    u, v, w = _SAMPLES[k]
+    return gp_Pnt(u * A.X() + v * B.X() + w * C.X(), u * A.Y() + v * B.Y() + w * C.Y(), u * A.Z() + v * B.Z() + w * C.Z())
+
+
+def _upper_bounds(surf, tr, nodes, ftris):
+    """For every sample point of a face's triangles (4 per triangle, in order): a distance to the surface that is
+    never smaller than the true one, the distance to SOME point of the surface: the point at the sample's own
+    surface parameters (interpolated from the mesh nodes'), moved by a local Newton step to the nearest point
+    around it. inf where no such point is available (no UV nodes, a parameter outside the surface)."""
+    from OCP.Extrema import Extrema_GenLocateExtPS
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    ub = array.array("d")
+    if not tr.HasUVNodes():
+        ub.extend([math.inf] * (4 * len(ftris)))
+        return ub
+    uvs = [tr.UVNode(k) for k in range(1, tr.NbNodes() + 1)]
+    u0, u1, v0, v1 = surf.Bounds()
+    uper, vper = surf.IsUPeriodic(), surf.IsVPeriodic()
+
+    def on_surface(U, V):
+        return (uper or u0 <= U <= u1) and (vper or v0 <= V <= v1)
+
+    adaptor = GeomAdaptor_Surface(surf)          # kept alive: the extremum below holds a reference to it
+    ext = Extrema_GenLocateExtPS(adaptor)
+    for a, b, c in ftris:
+        A, B, C = nodes[a - 1], nodes[b - 1], nodes[c - 1]
+        pa, pb, pc = uvs[a - 1], uvs[b - 1], uvs[c - 1]
+        for k, (u, v, w) in enumerate(_SAMPLES):
+            q = _sample(A, B, C, k)
+            U, V = u * pa.X() + v * pb.X() + w * pc.X(), u * pa.Y() + v * pb.Y() + w * pc.Y()
+            d = q.Distance(surf.Value(U, V)) if on_surface(U, V) else math.inf
+            try:
+                ext.Perform(q, U, V)
+                if ext.IsDone():
+                    pu, pv = ext.Point().Parameter()
+                    if on_surface(pu, pv):
+                        d = min(d, math.sqrt(ext.SquareDistance()))
+            except Exception:              # no local extremum: the plain surface point's distance stays the bound
+                pass
+            ub.append(d if d == d else math.inf)
+    return ub
+
+
+def _mesh_once(shape, lin, ang_deg, exhaustive=False):
+    """Mesh, extract and MEASURE: -> (points, tris, measured_dev, worst_type, occt_dev, missing).
+
+    measured_dev is the largest distance from a sample point of a triangle on a curved face (its centroid and edge
+    midpoints) to the exact surface, as OCCT's projection (GeomAPI_ProjectPointOnSurf) finds it; worst_type is the
+    surface type of the first face (in order) where it occurs.
+
+    On analytic faces (cylinder, cone, sphere, torus) every sample is projected; that projection is closed-form.
+    On free-form faces (B-spline, Bezier, offset, swept...) it searches the whole surface, up to milliseconds per
+    point (hours for one large face), so there only the samples that can be the worst are projected: every sample
+    first gets a cheap upper bound of its distance (_upper_bounds), then samples are projected in descending
+    order of their bound until the bound falls below the worst distance found (minus BOUND_MARGIN). A sample
+    left out cannot be farther than the worst one, so the result is the same as projecting every sample
+    (exhaustive=True does that, for tests)."""
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.BRepTools import BRepTools
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_SurfaceType as ST
     from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
-    from OCP.gp import gp_Pnt
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
 
+    analytic = (ST.GeomAbs_Cylinder, ST.GeomAbs_Cone, ST.GeomAbs_Sphere, ST.GeomAbs_Torus)
     BRepTools.Clean_s(shape)
-    BRepMesh_IncrementalMesh(shape, lin, False, math.radians(ang_deg), True)
-    points, tris, occt_dev, true_dev, missing, worst_type = [], [], 0.0, 0.0, 0, None
-    samples = ((1 / 3, 1 / 3, 1 / 3), (0.5, 0.5, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5))
+    BRepMesh_IncrementalMesh(shape, lin, False, math.radians(ang_deg), OCCT_THREADS)
+    points, tris, occt_dev, missing = [], [], 0.0, 0
+    best = [0.0, None, None]          # worst distance, its surface type, its face's index (the first face wins a tie)
+    free = []                         # free-form faces: [index, type, surface, nodes, triangles, bounds, projector]
+
+    def consider(d, fi, stype):
+        if d > best[0] or (d == best[0] and best[2] is not None and fi < best[2]):
+            best[:] = [d, stype, fi]
+
+    fi = -1
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
+        fi += 1
         face = TopoDS.Face(exp.Current())
         loc = TopLoc_Location()
         tr = BRep_Tool.Triangulation_s(face, loc)
@@ -506,24 +597,58 @@ def _mesh_once(shape, lin, ang_deg):
         stype = BRepAdaptor_Surface(face).GetType()
         if stype != ST.GeomAbs_Plane:    # planar facets of a planar face are exact
             surf = BRep_Tool.Surface_s(face, TopLoc_Location())              # same local frame as the nodes
-            proj = None
-            for a, b, c in ftris:
-                A, B, C = nodes[a - 1], nodes[b - 1], nodes[c - 1]
-                for (u, v, w) in samples:
-                    q = gp_Pnt(u * A.X() + v * B.X() + w * C.X(), u * A.Y() + v * B.Y() + w * C.Y(), u * A.Z() + v * B.Z() + w * C.Z())
-                    if proj is None:
-                        proj = GeomAPI_ProjectPointOnSurf(q, surf)
-                    else:
-                        proj.Perform(q)
-                    if proj.NbPoints():
-                        d = proj.LowerDistance()
-                        if d > true_dev:
-                            true_dev, worst_type = d, str(stype).split("_")[-1]
+            name = str(stype).split("_")[-1]
+            if exhaustive or stype in analytic:
+                proj, fmax = None, 0.0
+                for a, b, c in ftris:
+                    A, B, C = nodes[a - 1], nodes[b - 1], nodes[c - 1]
+                    for k in range(4):
+                        q = _sample(A, B, C, k)
+                        if proj is None:
+                            proj = GeomAPI_ProjectPointOnSurf(q, surf)
+                        else:
+                            proj.Perform(q)
+                        if proj.NbPoints():
+                            fmax = max(fmax, proj.LowerDistance())
+                if fmax > 0.0:
+                    consider(fmax, fi, name)
+            elif ftris:
+                free.append([fi, name, surf, nodes, ftris, _upper_bounds(surf, tr, nodes, ftris), None])
         exp.Next()
-    return points, tris, true_dev, worst_type, occt_dev, missing
+
+    def project(f, k):
+        """sample k of free-form face f, projected as the point-by-point check does (one projector per face, set up
+        with the face's first sample): -> distance, or None where OCCT finds no projection"""
+        _, _, surf, nodes, ftris, _, proj = f
+        if proj is None:
+            a, b, c = ftris[0]
+            f[6] = proj = GeomAPI_ProjectPointOnSurf(_sample(nodes[a - 1], nodes[b - 1], nodes[c - 1], 0), surf)
+            if k == 0:
+                return proj.LowerDistance() if proj.NbPoints() else None
+        a, b, c = ftris[k // 4]
+        proj.Perform(_sample(nodes[a - 1], nodes[b - 1], nodes[c - 1], k % 4))
+        return proj.LowerDistance() if proj.NbPoints() else None
+
+    if free:
+        done = set()
+        for j, f in enumerate(free):           # a first worst value: each face's sample with the largest bound
+            k = max(range(len(f[5])), key=f[5].__getitem__)
+            done.add((j, k))
+            d = project(f, k)
+            if d is not None:
+                consider(d, f[0], f[1])
+        todo = sorted(((ub, j, k) for j, f in enumerate(free) for k, ub in enumerate(f[5])
+                       if ub >= best[0] - BOUND_MARGIN and (j, k) not in done), key=lambda t: (-t[0], t[1], t[2]))
+        for ub, j, k in todo:
+            if ub < best[0] - BOUND_MARGIN:
+                break
+            d = project(free[j], k)
+            if d is not None:
+                consider(d, free[j][0], free[j][1])
+    return points, tris, best[0], best[1], occt_dev, missing
 
 
-def tessellate(shape, tol, angtol_deg=20.0, max_refine=2, tri_budget=600_000):
+def tessellate(shape, tol, angtol_deg=20.0, max_refine=2, tri_budget=600_000, exhaustive=False):
     """-> (Mesh, report).
 
     The deviation is MEASURED, not taken from the mesher (whose own figure was found
@@ -539,7 +664,7 @@ def tessellate(shape, tol, angtol_deg=20.0, max_refine=2, tri_budget=600_000):
     """
     best, lin, ang, it, first = None, tol, angtol_deg, 0, None
     for it in range(max_refine + 1):
-        res = _mesh_once(shape, lin, ang)
+        res = _mesh_once(shape, lin, ang, exhaustive)
         if first is None:
             first = res
         if best is not None and res[5] <= best[5] and res[2] > 0.75 * best[2]:
@@ -553,7 +678,7 @@ def tessellate(shape, tol, angtol_deg=20.0, max_refine=2, tri_budget=600_000):
     if best[2] > tol * (1 + 1e-9):
         split = _split_faces(shape, 20.0)
         if split is not None:
-            res = _mesh_once(split, tol, angtol_deg)
+            res = _mesh_once(split, tol, angtol_deg, exhaustive)
             if res[5] == 0 and res[2] < best[2] and weld(res[0], res[1]).watertight():
                 best, method = res, "split faces"
     points, tris, dev, worst, occt_dev, missing = best
@@ -568,6 +693,119 @@ def tessellate(shape, tol, angtol_deg=20.0, max_refine=2, tri_budget=600_000):
         display = weld(first[0], first[1])
         report["display_ntri"], report["display_deviation"] = display.ntri, first[2]
     return mesh, report, display
+
+
+# --------------------------------------------------------------------------- meshes as the compile caches them
+# One function computes them and one saves them, used alike by the compile (CadCache) and by the worker processes
+# that mesh several parts at once (meshworker), so a part's mesh is the same whichever process made it.
+
+def mesh_result(shape, tol, angtol):
+    """A part's simulation mesh: -> (Mesh, report, display Mesh or None); the report adds the timing and volumes."""
+    import time
+    t = time.time()
+    mesh, rep, view = tessellate(shape, tol, angtol)
+    rep["seconds"] = time.time() - t
+    rep["brep_volume"] = brep_volume(shape)
+    rep["mesh_volume"] = mesh.volume()
+    return mesh, rep, view
+
+
+def display_result(shape, tol, angtol):
+    """Only something to look at, for a part excluded from the simulation: OCCT's mesh as it comes (one pass at
+    tol and angtol), its deviation NOT measured. -> (Mesh, report, None)."""
+    import time
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepTools import BRepTools
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    t = time.time()
+    BRepTools.Clean_s(shape)
+    BRepMesh_IncrementalMesh(shape, tol, False, math.radians(angtol), OCCT_THREADS)
+    points, tris, missing = [], [], 0
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face(exp.Current())
+        loc = TopLoc_Location()
+        tr = BRep_Tool.Triangulation_s(face, loc)
+        if tr is None:
+            missing += 1
+        else:
+            Tr, base = loc.Transformation(), len(points)
+            for k in range(1, tr.NbNodes() + 1):
+                q = tr.Node(k).Transformed(Tr)
+                points.append((q.X(), q.Y(), q.Z()))
+            rev = face.Orientation() == TopAbs_REVERSED
+            for k in range(1, tr.NbTriangles() + 1):
+                a, b, c = tr.Triangle(k).Get()
+                tris.append((base + a - 1, base + c - 1, base + b - 1) if rev else (base + a - 1, base + b - 1, base + c - 1))
+        exp.Next()
+    BRepTools.Clean_s(shape)
+    mesh = weld(points, tris)
+    rep = {"tol": tol, "display_only": True, "deviation": None, "tol_met": None, "watertight": None,
+           "faces_missing": missing, "ntri": mesh.ntri, "seconds": time.time() - t}
+    return mesh, rep, None
+
+
+def save_result(cache_dir, key, mesh, rep, view):
+    """into the mesh cache: <key>.mesh (+ .view.mesh), then <key>.json last (a result counts once its .json is
+    there); each file written under a temporary name and renamed, so a reader never sees half a file"""
+    import json
+    os.makedirs(cache_dir, exist_ok=True)
+
+    def put(suffix, write):
+        p = os.path.join(cache_dir, key + suffix)
+        tmp = f"{p}.{os.getpid()}.tmp"
+        write(tmp)
+        os.replace(tmp, p)
+
+    put(".mesh", lambda p: save_mesh(p, mesh))
+    if view is not None:
+        put(".view.mesh", lambda p: save_mesh(p, view))
+
+    def dump(p):
+        with open(p, "w") as f:
+            json.dump(rep, f)
+    put(".json", dump)
+
+
+def load_result(cache_dir, key):
+    """-> (Mesh, report, display Mesh or None) from the mesh cache, or None"""
+    import json
+    mp, rp, vp = (os.path.join(cache_dir, key + s) for s in (".mesh", ".json", ".view.mesh"))
+    if not (os.path.exists(mp) and os.path.exists(rp)):
+        return None
+    with open(rp) as f:
+        rep = json.load(f)
+    return load_mesh(mp), rep, (load_mesh(vp) if os.path.exists(vp) else None)
+
+
+def write_shapes(path, shapes):
+    """several shapes into one OCCT binary file (exact: the same bytes as each shape's own digest is taken from)"""
+    from OCP.BinTools import BinTools, BinTools_FormatVersion
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+    comp, b = TopoDS_Compound(), BRep_Builder()
+    b.MakeCompound(comp)
+    for s in shapes:
+        b.Add(comp, s)
+    BinTools.Write_s(comp, path, False, False, BinTools_FormatVersion.BinTools_FormatVersion_CURRENT)
+
+
+def read_shapes(path):
+    """-> the shapes write_shapes wrote, in order, or None if the file cannot be read"""
+    from OCP.BinTools import BinTools
+    from OCP.TopoDS import TopoDS_Shape, TopoDS_Iterator
+    comp = TopoDS_Shape()
+    if not BinTools.Read_s(comp, path):
+        return None
+    out, it = [], TopoDS_Iterator(comp)
+    while it.More():
+        out.append(it.Value())
+        it.Next()
+    return out
 
 
 def recognize(shape, rel=1e-9):
@@ -672,11 +910,40 @@ def write_step(path, items):
     doc = _xcaf_doc(items)
     with _quiet_stdout():
         w = STEPCAFControl_Writer()
+        w.SetMaterialMode(True)
         if not w.Transfer(doc, STEPControl_AsIs):
             raise ValueError("STEP transfer failed")
         ok = w.Write(str(path)) == IFSelect_RetDone
     if not ok:
         raise ValueError(f"could not write {path}")
+    if any(it.get("material") for it in items):
+        _fix_density_units(path)
+
+
+def _fix_density_units(path):
+    """OpenCASCADE writes a density's unit as gram^3 centimetre^2 (meaning g/cm^3): give it the exponents of a
+    density (gram^1 centimetre^-3), so that every reader converts the value correctly"""
+    import re
+    with open(path, encoding="latin-1") as f:
+        text = f.read()
+    units = set(re.findall(r"MEASURE_REPRESENTATION_ITEM\(\s*'density'\s*,\s*POSITIVE_RATIO_MEASURE\([^)]*\)\s*,\s*#(\d+)\s*\)", text))
+    elems = set()
+    for u in units:
+        m = re.search(rf"(?m)^#{u}\s*=\s*DERIVED_UNIT\(\(([^)]*)\)\)\s*;", text)
+        if m:
+            elems |= set(re.findall(r"#(\d+)", m.group(1)))
+
+    def fix(m):
+        if m.group(1) not in elems:
+            return m.group(0)
+        unit = re.search(rf"(?m)^#{m.group(2)}\s*=\s*([^;]*);", text)
+        body, exp = (unit.group(1) if unit else ""), float(m.group(3))
+        new = "1." if "MASS_UNIT" in body and exp == 3 else "-3." if "LENGTH_UNIT" in body and exp == 2 else None
+        return m.group(0) if new is None else f"#{m.group(1)} = DERIVED_UNIT_ELEMENT(#{m.group(2)},{new});"
+    fixed = re.sub(r"(?m)^#(\d+)\s*=\s*DERIVED_UNIT_ELEMENT\(#(\d+)\s*,\s*([-+0-9.Ee]+)\)\s*;", fix, text)
+    if fixed != text:
+        with open(path, "w", encoding="latin-1") as f:
+            f.write(fixed)
 
 
 def write_iges(path, items):
@@ -731,6 +998,7 @@ def _xcaf_doc(items, flat=False):
     doc = TDocStd_Document(TCollection_ExtendedString("accelotl-export"))
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     ctool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+    mtool = XCAFDoc_DocumentTool.MaterialTool_s(doc.Main())
     asm = None if flat else tool.NewShape()
     if asm is not None:
         TDataStd_Name.Set_s(asm, TCollection_ExtendedString("accelotl"))
@@ -749,14 +1017,29 @@ def _xcaf_doc(items, flat=False):
         if it.get("color"):
             r, g, b = it["color"][:3]
             ctool.SetColor(lab, Quantity_Color(r, g, b, Quantity_TypeOfColor.Quantity_TOC_RGB), XCAFDoc_ColorType.XCAFDoc_ColorSurf)
+        if it.get("material"):                # a material name and density (g/cm^3) for CAD programs (STEP)
+            from OCP.TCollection import TCollection_HAsciiString
+            mat = it["material"]
+            mtool.SetMaterial(lab, TCollection_HAsciiString(mat["name"]), TCollection_HAsciiString(""),
+                              float(mat.get("density") or 0.0), TCollection_HAsciiString("density"),
+                              TCollection_HAsciiString("POSITIVE_RATIO_MEASURE"))
     tool.UpdateAssemblies()
     return doc
 
 
 class _quiet_stdout:
-    """Silence OCCT's transfer statistics (written to file descriptor 1 by C++)."""
+    """Silence OCCT's transfer statistics (written to file descriptor 1 by C++). OCCT's own messages below the level
+    of a failure are switched off too: they are buffered and would otherwise appear later, outside this block."""
+    _messages_off = False
+
     def __enter__(self):
         import sys
+        if not _quiet_stdout._messages_off:
+            from OCP.Message import Message, Message_Gravity
+            printers = Message.DefaultMessenger_s().Printers()
+            for i in range(1, printers.Length() + 1):
+                printers.Value(i).SetTraceLevel(Message_Gravity.Message_Fail)
+            _quiet_stdout._messages_off = True
         sys.stdout.flush()
         self.saved = os.dup(1)
         self.null = os.open(os.devnull, os.O_WRONLY)

@@ -341,8 +341,6 @@ def import_project(folder, name, filename, stream, size, material=None, units=No
     if ext not in IMPORT_FORMATS or not re.match(r"[^\x00-\x1f\"#]+$", fname):
         raise ProjectError("import a CAD file (.step, .stp, .igs, .iges, .brep, .stl, .3mf, .obj, .ply), .gdml or .g4bl (no quotes or # in its name)")
     fmt_ = IMPORT_FORMATS[ext]
-    if fmt_ in MATERIAL_FORMATS and not material:
-        raise ProjectError("choose the material of the parts (CAD files carry none)")
     if material and not re.match(r"[A-Za-z_][A-Za-z0-9_+-]*$", material):
         raise ProjectError(f"material: {material!r} is not a material name")
     units = {"in": "inch"}.get(units, units)

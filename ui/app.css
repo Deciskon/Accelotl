@@ -107,7 +107,7 @@ h2 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
 .ctx button { display: block; width: 100%; text-align: left; padding: 5px 10px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
 .ctx button:hover, .ctx button:focus-visible { background: color-mix(in srgb, var(--accent) 16%, transparent); outline: none; }
 .ctx hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
-.picker { position: fixed; width: 330px; padding: 8px; }
+.picker { position: fixed; width: 330px; padding: 8px; z-index: 35; }   /* above modals: it is also opened from them */
 .picker input { width: 100%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); font: 12.5px var(--mono); }
 .picker .ttl { font-size: 12px; color: var(--muted); margin: 0 0 6px; word-break: break-all; }
 .picker ul { list-style: none; margin: 6px 0 0; padding: 0; max-height: 300px; overflow: auto; font: 12px var(--mono); }
@@ -271,6 +271,10 @@ td.bad { color: var(--err); font-weight: 600; } td.good { color: var(--ok); }
 .modal .box { width: min(860px, 94vw); max-height: 86vh; overflow: auto; background: var(--panel); border-radius: 10px; border: 1px solid var(--line); padding: 18px 20px; box-shadow: 0 12px 40px rgba(0,0,0,.35); }
 .modal .label { font-size: 15px; font-weight: 600; margin: 6px 0 12px; }
 .modal .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; flex-wrap: wrap; }
+.mgroup { margin: 4px 0 10px; } .mgroup .big { font-size: 16px; font-weight: 650; }
+.mparts { font: 11.5px var(--mono); color: var(--muted); max-height: 9em; overflow: auto; margin: 6px 0; word-break: break-all; }
+.mprop { padding: 8px 10px; border-radius: 6px; background: var(--soft); margin: 8px 0; } .mprop code { font-size: 12px; }
+.mname { width: 100%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); font: 13px var(--font); margin-top: 4px; }
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 40; padding: 8px 14px; border-radius: 6px; background: var(--fg); color: var(--bg); font-size: 13px; max-width: 80vw; box-shadow: 0 6px 18px rgba(0,0,0,.25); }
 .toast.err { background: var(--err); color: #fff; }
 @media (max-width: 760px) { .tab { flex-direction: column; } .view { flex: none; height: 55vh; } .panel { width: auto; flex: 1; border-right: 0; border-top: 1px solid var(--line); } .file { display: none; } }

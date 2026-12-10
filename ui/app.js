@@ -1058,8 +1058,8 @@
     E.drop = { file: r, material: null };
     $("dropTitle").textContent = file.name; $("dropText").textContent = `saved as ${r.path} next to the .acc file (${(r.size / 1e6).toFixed(2)} MB, ${r.format.toUpperCase()})`;
     $("dropAs").innerHTML = `<option value="">a new import</option>` + r.same_format_imports.map(id => `<option value="${esc(id)}">a new version of the import ${esc(id)}</option>`).join("");
-    $("dropName").value = r.name; $("dropMat").textContent = "choose…"; $("dropUnits").value = "mm";
-    $("dropMatRow").hidden = r.format === "gdml"; $("dropUnitsRow").hidden = !UNITLESS.has(r.format);
+    $("dropName").value = r.name; $("dropUnits").value = "mm";
+    $("dropUnitsRow").hidden = !UNITLESS.has(r.format);
     $("dropNew").hidden = false; $("dropReport").innerHTML = ""; $("dropModal").hidden = false;
   }
   $("dropAs").addEventListener("change", async () => {
@@ -1078,23 +1078,30 @@
         : `${r.parts} parts: the geometry is identical to the version in use.`);
     } catch (err) { rep.textContent = err.message; }
   });
-  $("dropMat").addEventListener("click", e => openPickerFor("material of the imported parts", e.clientX, e.clientY, m => { E.drop.material = m; $("dropMat").textContent = m; }));
   $("dropCancel").addEventListener("click", () => { $("dropModal").hidden = true; E.drop = null; });
-  $("dropOk").addEventListener("click", () => {
+  $("dropOk").addEventListener("click", async () => {
     const d = E.drop; if (!d) return;
     const target = $("dropAs").value, f = d.file;
-    let op;
-    if (target) op = { op: "import_file", target, value: f.path, label: `${target}: new CAD file ${f.path}` };
+    const ops = [];
+    if (target) ops.push({ op: "import_file", target, value: f.path, label: `${target}: new CAD file ${f.path}` });
     else {
       const name = ($("dropName").value || f.name).trim();
       if (!/^[A-Za-z_][\w.-]*$/.test(name)) { toast("name: letters, digits, _ . - (starting with a letter)", true); return; }
-      if (f.format !== "gdml" && !d.material) { toast("choose the material of the imported parts (no part without a material)", true); return; }
       const q = /[\s"#]/.test(f.path) ? `"${f.path}"` : f.path;
-      op = { op: "add_import", name, line: `import ${q} name=${name}` + (d.material ? ` material=${d.material}` : "") + (UNITLESS.has(f.format) && $("dropUnits").value !== "mm" ? ` units=${$("dropUnits").value}` : ""),
-             label: `import ${f.path} as ${name}` };
+      const line = `import ${q} name=${name}` + (UNITLESS.has(f.format) && $("dropUnits").value !== "mm" ? ` units=${$("dropUnits").value}` : "");
+      if (f.format === "gdml") ops.push({ op: "add_import", name, line, label: `import ${f.path} as ${name}` });   // GDML brings its materials
+      else {                              // the file's material types, one by one: part of the one import edit
+        let r;
+        try { r = await api("/api/cad-file-materials", { file: f.path, name }); } catch (err) { toast(err.message, true); return; }
+        $("dropModal").hidden = true;
+        const decisions = await walkMaterials(r.groups, "import", `${f.name}: the materials of its parts`);
+        if (!decisions) { $("dropModal").hidden = false; return; }
+        try { r = await api("/api/cad-materials", { import: name, decisions, new_import: line }); } catch (err) { toast(err.message, true); return; }
+        ops.push(...r.ops);
+      }
     }
     $("dropModal").hidden = true; E.drop = null;
-    queueOps([op]); openReview();
+    queueOps(ops); openReview();
   });
 
   // ============================================================ pending operations
@@ -1110,7 +1117,7 @@
     if (dirtyBlock()) return;
     if (ops.length) pushHistory();
     for (const op of ops) {
-      const same = o => o.op === op.op && o.target === op.target && o.key === op.key && o.name === op.name;
+      const same = o => o.op === op.op && o.target === op.target && o.key === op.key && o.name === op.name && o.import === op.import && o.cadmaterial === op.cadmaterial;
       S.pending = S.pending.filter(o => !same(o));
       if (op.op === "move") S.pending = S.pending.filter(o => !(o.target === op.target && ["offset", "rotate", "position", "rotation"].includes(o.key)));
       if ((op.op === "set" || op.op === "unset") && ["offset", "rotate", "position", "rotation"].includes(op.key)) S.pending = S.pending.filter(o => !(o.op === "move" && o.target === op.target));
@@ -1398,6 +1405,12 @@
     $("pickInput").value = ""; renderPicker(); $("pickInput").focus();
   }
   function closePicker() { $("picker").hidden = true; picker.ps = []; picker.onPick = null; picker.nistOnly = false; }
+  // densities are kept in g/cm3 (as the .acc file's density=) and SHOWN in SI units, kg/m3
+  function kgm3(d) {
+    if (d === null || d === undefined) return "—";
+    const v = d * 1000;
+    return (v !== 0 && (Math.abs(v) < 0.01 || Math.abs(v) >= 1e7) ? v.toExponential(3) : String(+v.toPrecision(5))) + " kg/m³";
+  }
   function densityOf(name) {
     const u = S.scene && S.scene.materials && S.scene.materials[name];
     if (u) return u.density;
@@ -1412,7 +1425,7 @@
     picker.items = ordered.filter(m => !q || m.name.toLowerCase().includes(q)).slice(0, 200);
     picker.act = 0;
     const cur = picker.ps.length === 1 ? effective(picker.ps[0], "material") : null;   // (none when choosing for a new part)
-    $("pickList").innerHTML = picker.items.map((m, i) => `<li data-i="${i}" class="${i === 0 ? "act" : ""} ${m.name === cur ? "cur" : ""}"><span>${esc(m.name)}${m.user ? " · defined in file" : ""}</span><span class="d">${m.density < 0.01 ? m.density.toExponential(2) : +m.density.toFixed(4)} g/cm³</span></li>`).join("") || "<li>no match</li>";
+    $("pickList").innerHTML = picker.items.map((m, i) => `<li data-i="${i}" class="${i === 0 ? "act" : ""} ${m.name === cur ? "cur" : ""}"><span>${esc(m.name)}${m.user ? " · defined in file" : ""}</span><span class="d">${kgm3(m.density)}</span></li>`).join("") || "<li>no match</li>";
   }
   $("pickInput").addEventListener("input", renderPicker);
   $("pickInput").addEventListener("keydown", e => {
@@ -1570,7 +1583,7 @@
     }
     const w = world, vol = p.rep.volume, mat = effective(p, "material");
     let massTxt = "";
-    if (vol && mat) { try { await loadNist(); } catch (e) { /* no densities */ } const rho = densityOf(mat); if (rho) massTxt = `\nmass ${(vol * rho / 1000).toFixed(4)} g (${mat}, ${rho} g/cm³)`; }
+    if (vol && mat) { try { await loadNist(); } catch (e) { /* no densities */ } const rho = densityOf(mat); if (rho) massTxt = `\nmass ${(vol * rho / 1000).toFixed(4)} g (${mat}, ${kgm3(rho)})`; }
     addMeasure("dimensions", objs, `dimensions of ${shortName(it)}`,
       `${ownTxt}\nglobal axes: ${f4(w[3] - w[0])} × ${f4(w[4] - w[1])} × ${f4(w[5] - w[2])} mm ${exact ? "(exact B-rep)" : "(from the mesh)"}\n  x ${f4(w[0])} … ${f4(w[3])}\n  y ${f4(w[1])} … ${f4(w[4])}\n  z ${f4(w[2])} … ${f4(w[5])}` +
       (vol ? `\nvolume ${vol.toFixed(4)} mm³${p.rep.mode === "exact" || p.cad ? " (exact)" : ""}` : "") + massTxt);
@@ -2029,6 +2042,7 @@
             <td><div class="actions">
               ${i.pinned && i.pinned === i.sha.slice(0, 12) ? "" : `<button class="btn" data-act="pin" data-id="${esc(i.id)}" type="button" title="record this file's checksum (sha=) in the import line: a changed file is then an error until you review it">Lock version</button>`}
               ${changed ? `<button class="btn loud" data-act="compare" data-id="${esc(i.id)}" type="button">Compare with the file on disk</button>` : ""}
+              ${i.file_materials ? `<button class="btn" data-act="file-materials" data-id="${esc(i.id)}" type="button" title="the file names materials for ${i.file_materials} part${i.file_materials === 1 ? "" : "s"}: proposed as Geant4 materials (you review every change)">materials in the file (${i.file_materials})</button>` : ""}
               ${ONSHAPE.test(i.cad || "") ? `<span class="v" style="width:100%">Onshape (read-only):</span>
                 <button class="btn sm" data-act="os-status" data-id="${esc(i.id)}" type="button" title="has the Onshape document changed since this STEP? (reads only)">changed?</button>
                 <button class="btn sm" data-act="os-materials" data-id="${esc(i.id)}" type="button" title="Onshape's materials, proposed as Geant4 materials (reads only; you review every change)">materials</button>
@@ -2065,7 +2079,7 @@
       const s = r.summary;
       $("onshapeText").textContent = `${s.found} of ${s.parts} parts found in the Onshape document; ${s.proposals} material change${s.proposals === 1 ? "" : "s"} proposed. Nothing changes until you keep them in the Code tab.`;
       $("onshapeTable").innerHTML = "<tr><th>part</th><th>in Onshape</th><th>material</th><th>density</th><th>now</th><th>proposed</th><th></th></tr>" + r.rows.map(x =>
-        `<tr><td>${esc(x.id)}</td><td>${esc(x.onshape || "—")}</td><td>${esc(x.material || "—")}</td><td class="num">${x.density ? x.density.toFixed(3) + " g/cm³" : "—"}</td>
+        `<tr><td>${esc(x.id)}</td><td>${esc(x.onshape || "—")}</td><td>${esc(x.material || "—")}</td><td class="num">${x.density ? kgm3(x.density) : "—"}</td>
          <td>${esc(x.current || "—")}</td><td class="${x.proposal && x.proposal !== x.current ? "changed" : ""}">${esc(x.proposal || "—")}</td><td><span class="v">${esc(x.note || "")}</span></td></tr>`).join("");
       if (r.ops.length) {
         const b = document.createElement("button"); b.className = "btn loud"; b.type = "button";
@@ -2082,10 +2096,72 @@
          <td class="num ${x.brep_rel !== null && Math.abs(x.brep_rel) > 1e-4 ? "bad" : ""}">${fmtRel(x.brep_rel)}</td><td class="num">${fmtRel(x.mesh_rel)}</td></tr>`).join("");
     }
   }
+  // ---- material types, one at a time (the user's design): import = the CAD file's materials -> Geant4 materials, each
+  // applied to ALL parts of that material (No: vacuum); export = Geant4 materials -> CAD names (No: no material in the
+  // file). Resolves with the decisions, or null if cancelled.
+  const VACUUM = "G4_Galactic";
+  function walkMaterials(groups, mode, title, pickerOpts = {}) {
+    return new Promise(resolve => {
+      const box = $("matModal"), out = [];
+      let k = 0;
+      const finish = v => { box.hidden = true; document.removeEventListener("keydown", onKey, true); resolve(v); };
+      const onKey = e => { if (e.key === "Escape" && !box.hidden && $("picker").hidden) { e.preventDefault(); e.stopPropagation(); finish(null); } };
+      document.addEventListener("keydown", onKey, true);
+      const btn = (text, cls, f) => { const b = document.createElement("button"); b.type = "button"; b.className = "btn " + (cls || ""); b.textContent = text; b.addEventListener("click", f); return b; };
+      const partsList = g => g.parts.length ? `<div class="mparts">${g.parts.slice(0, 12).map(esc).join("<br>")}${g.parts.length > 12 ? `<br>… and ${g.parts.length - 12} more` : ""}</div>` : "";
+      const n = g => g.count === null || g.count === undefined ? "all parts" : `${g.count} part${g.count === 1 ? "" : "s"}`;
+      const next = () => {
+        if (k >= groups.length) { finish(out); return; }
+        const g = groups[k], acts = $("matActions");
+        $("matTitle").textContent = title;
+        $("matStep").textContent = `material ${k + 1} of ${groups.length}`;
+        acts.innerHTML = "";
+        const decide = d => { out.push(d); k++; next(); };
+        const choose = e => openPickerFor(g.name === null ? "material of the parts without one" : `material of all parts made of ${g.name}`,
+          e.clientX - 160, e.clientY - 300, m => decide({ name: g.name, material: m, define: null }), Object.assign({ anyState: true }, pickerOpts));
+        if (mode === "export") {
+          $("matBody").innerHTML = `<div class="mgroup"><span class="big">${esc(g.material)}</span> · ${kgm3(g.density)} · ${n(g)}</div>${partsList(g)}
+            <div class="mprop">In the STEP file, give these parts the material<input class="mname" id="matName" value="${esc(g.cad_name)}" spellcheck="false">with the density ${kgm3(g.density)}?</div>`;
+          acts.append(btn("Cancel", "", () => finish(null)),
+            btn("No: no material in the file", "", () => decide({ material: g.material, name: "" })),
+            btn(`Yes, for all ${n(g)}`, "primary", () => decide({ material: g.material, name: ($("matName").value || "").trim() || g.cad_name })));
+          return;
+        }
+        if (g.name === null) {
+          $("matBody").innerHTML = `<div class="mgroup"><span class="big">${n(g)}</span> ${g.count === 1 ? "has" : "have"} no material in the file.</div>${partsList(g)}
+            <div class="mprop">Choose the Geant4 material for ${g.count === 1 ? "it" : "them"}, or vacuum (${VACUUM}).</div>`;
+          acts.append(btn("Cancel", "", () => finish(null)), btn(`Vacuum`, "", () => decide({ name: null, material: VACUUM, define: null })),
+            btn(`Choose a material…`, "primary", choose));
+          return;
+        }
+        const prop = g.proposal
+          ? `Proposed: <b>${esc(g.proposal)}</b> (${kgm3(g.proposal_density_kg_m3 / 1000)})${g.define ? `, a new material: <code>${esc(g.define)}</code>` : ""}<br><span class="v">${esc(g.note)}</span>`
+          : `<span class="v">${esc(g.note)}</span>`;
+        $("matBody").innerHTML = `<div class="mgroup"><span class="big">${esc(g.name)}</span> · ${g.density_kg_m3 !== null ? kgm3(g.density_kg_m3 / 1000) : "no density in the file"} · ${n(g)}</div>${partsList(g)}
+          <div class="mprop">${prop}</div>`;
+        acts.append(btn("Cancel", "", () => finish(null)), btn(`No: vacuum (${VACUUM})`, "", () => decide({ name: g.name, material: VACUUM, define: null })),
+          btn(g.proposal ? "Choose another…" : "Choose a material…", g.proposal ? "" : "primary", choose));
+        if (g.proposal) acts.append(btn(`Use ${g.proposal} for all ${n(g)}`, "primary", () => decide({ name: g.name, material: g.proposal, define: g.define || null })));
+      };
+      box.hidden = false; next();
+    });
+  }
+  // the material types of an import of the open project (CAD files table): the choices become reviewed edits
+  async function fileMaterials(imp) {
+    let r;
+    try { r = await api("/api/cad-materials", { import: imp.id }); } catch (err) { toast(err.message, true); return; }
+    const groups = r.groups.filter(g => g.name !== null || g.current.length === 0);   // the rest have the import's material=
+    if (!groups.length) { toast(`${imp.file} names no materials`); return; }
+    const decisions = await walkMaterials(groups, "import", `${imp.file}: materials named in the file`);
+    if (!decisions || !decisions.length) return;
+    try { r = await api("/api/cad-materials", { import: imp.id, decisions }); } catch (err) { toast(err.message, true); return; }
+    queueOps(r.ops); openReview();
+  }
   $("impTable").addEventListener("click", async e => {
     const b = e.target.closest("button[data-act]"); if (!b) return;
     const imp = S.scene.imports.find(i => i.id === b.dataset.id); if (!imp) return;
     if (b.dataset.act.startsWith("os-")) { onshapeCheck(imp, b.dataset.act.slice(3)); return; }
+    if (b.dataset.act === "file-materials") { fileMaterials(imp); return; }
     if (b.dataset.act === "pin") {
       queueOp({ op: "set_import", target: imp.id, key: "sha", value: imp.sha.slice(0, 12), label: `lock ${imp.file} to its current version (sha ${imp.sha.slice(0, 12)})` });
       openReview();
@@ -2118,7 +2194,17 @@
     if (open && S.dirty) { toast("save first: the export uses the saved file", true); return; }
     try {
       toast(`exporting ${baseName(path)} as ${fmt.toUpperCase()}…${open ? "" : " (compiling it first)"}`);
-      const r = await api("/api/export", Object.assign(open ? { format: fmt, text: S.saved } : { format: fmt, path }, opts.root ? { root: true } : {}));
+      let materials;
+      if (fmt === "step") {             // the Geant4 materials, one by one, as CAD material names and densities
+        const g = await api("/api/export-materials", open ? {} : { path });
+        if (g.groups.length) {
+          const decisions = await walkMaterials(g.groups, "export", `${baseName(path)} → STEP: the materials of its parts`);
+          if (!decisions) return;
+          materials = Object.fromEntries(decisions.map(d => [d.material, d.name]));
+        }
+      }
+      const r = await api("/api/export", Object.assign(open ? { format: fmt, text: S.saved } : { format: fmt, path }, opts.root ? { root: true } : {},
+                                                        materials ? { materials } : {}));
       const div = document.createElement("div");
       div.innerHTML = `<a href="/api/download?f=${encodeURIComponent(r.file)}&p=${encodeURIComponent(path)}">${esc(r.file)}</a> <span class="v">${esc(r.path)}</span>` + (r.notes.length ? `<br><span class="v">${r.notes.map(esc).join("<br>")}</span>` : "");
       div.style.marginTop = "8px";
@@ -2707,7 +2793,6 @@
     let n = file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_.+-]+/g, "_").replace(/^[^A-Za-z0-9_]+/, "").slice(0, 100) || "project";
     $("pjImpName").value = n;
     folderChoices($("pjImpFolder"));
-    $("pjImpMatRow").hidden = fmt === "gdml" || fmt === "g4bl"; $("pjImpMat").textContent = "choose…";
     $("pjImpUnitsRow").hidden = !UNITLESS.has(fmt); $("pjImpUnits").value = "mm";
     $("pjImpTolRow").hidden = MESH_FILE.has(fmt) || fmt === "g4bl";
   }
@@ -2721,13 +2806,10 @@
   pjTab.addEventListener("dragover", e => { if (!e.dataTransfer || ![...(e.dataTransfer.types || [])].includes("Files")) return; e.preventDefault(); pjDrop.classList.add("over"); });
   pjTab.addEventListener("dragleave", e => { if (!pjTab.contains(e.relatedTarget)) pjDrop.classList.remove("over"); });
   pjTab.addEventListener("drop", e => { if (!e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); pjDrop.classList.remove("over"); chooseImport(e.dataTransfer.files[0]); });
-  $("pjImpMat").addEventListener("click", e => openPickerFor("material of the imported parts", e.clientX - 300, e.clientY, m => { PJ.imp.material = m; $("pjImpMat").textContent = m; }, { nistOnly: true, anyState: true }));
   $("pjImpCancel").addEventListener("click", () => { PJ.imp = null; $("pjImportForm").hidden = true; $("pjImpState").textContent = ""; });
   $("pjImpGo").addEventListener("click", async () => {
     const im = PJ.imp; if (!im || im.busy) return;
-    if (CAD_KINDS.includes(im.fmt) && !im.material) { toast("choose the material of the parts first (CAD files carry none)", true); return; }
     const q = new URLSearchParams({ folder: $("pjImpFolder").value, name: $("pjImpName").value.trim(), file: im.file.name });
-    if (im.material && im.fmt !== "gdml") q.set("material", im.material);
     if (UNITLESS.has(im.fmt)) q.set("units", $("pjImpUnits").value);
     else if (!MESH_FILE.has(im.fmt) && $("pjImpTol").value.trim()) q.set("tol", $("pjImpTol").value.trim());
     im.busy = true; $("pjImpGo").disabled = true;
@@ -2743,6 +2825,10 @@
         if (!resp.ok) throw new Error(r.error || resp.statusText);
       }
       PJ.imp = null; $("pjImportForm").hidden = true; $("pjImpState").textContent = "";
+      if (r.material_groups && r.material_groups.length) {     // the file's material types, one by one
+        const decisions = await walkMaterials(r.material_groups, "import", `${baseName(r.cad)}: the materials of its parts`, { nistOnly: true });
+        if (decisions && decisions.length) r = await api("/api/projects", { action: "assign-materials", path: r.path, decisions });
+      }
       showImportResult(r);
       loadProjects();
     } catch (e) { $("pjImpState").textContent = ""; toast(e.message, true); }

@@ -1,6 +1,7 @@
 // Run with tests/ui/run.sh (starts a server on a throwaway copy: keeping changes WRITES that file).
 // Edit mode: drag a part (grid), undo/redo, a mate on the exact geometry, a new part from the palette (material first,
-// previewed until kept), duplicate and delete, keep, and a CAD file dropped as a new version of an import.
+// previewed until kept), duplicate and delete, keep, and a CAD file dropped as a new version of an import and as a new
+// import (its material types asked one by one).
 const { JSDOM, VirtualConsole } = require("jsdom");
 const fs = require("fs"), path = require("path");
 const BASE = process.argv[2], UI = process.argv[3];
@@ -159,6 +160,22 @@ const errors = [];
     await until(() => !$("diffView").hidden && $("diffView").querySelectorAll(".l.new").length > 0, 30000, "review of the new file");
     const newLines = [...$("diffView").querySelectorAll(".l.new .tx")].map(x => x.textContent);
     step("the import now reads the dropped file (pending, in review)", newLines.length === 1 && /^import imports\/demo(-\d+)?\.step name=trk/.test(newLines[0]), JSON.stringify(newLines));
+
+    // ---- the same file as a NEW import: its material types are asked one by one (demo.step names none: one question)
+    click($("discardAll"));
+    await until(() => $("diffView").hidden || !$("diffView").querySelectorAll(".l.new").length, 10000, "discarded");
+    dropOn(new (T().Vector3)(0, 0, 0), { types: ["Files"], getData: () => "", files: [file] });
+    await until(() => !$("dropModal").hidden, 30000, "drop dialog (new import)");
+    $("dropAs").value = ""; $("dropAs").dispatchEvent(new w.Event("change"));
+    $("dropName").value = "demo2";
+    click($("dropOk"));
+    await until(() => !$("matModal").hidden, 60000, "the materials of the dropped file");
+    step("a new import: no material asked up front; the file's material types one by one (here: one question for all its parts)",
+         /^\d+ parts have no material in the file/.test($("matBody").textContent.trim()), $("matBody").textContent.trim().slice(0, 80));
+    click([...$("matActions").querySelectorAll("button")].find(b => /^Vacuum$/.test(b.textContent)));
+    await until(() => $("matModal").hidden && !$("diffView").hidden && $("diffView").querySelectorAll(".l.new").length > 0, 30000, "review of the new import");
+    const lines2 = [...$("diffView").querySelectorAll(".l.new .tx")].map(x => x.textContent);
+    step("…proposed as an import whose parts are vacuum, as answered", lines2.some(l => /^import imports\/demo(-\d+)?\.step name=demo2 material=G4_Galactic$/.test(l)), JSON.stringify(lines2));
   } catch (e) { errors.push("test: " + e.stack); }
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no runtime errors");
   process.exit(errors.length ? 1 : 0);

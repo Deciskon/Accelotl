@@ -263,24 +263,46 @@ const active = async () => (await (await fetch(BASE + "/api/projects")).json()).
     const ev = new w.Event("drop", { bubbles: true, cancelable: true });
     Object.defineProperty(ev, "dataTransfer", { value: { types: ["Files"], files: [file] } });
     $("pjDrop").dispatchEvent(ev);
-    step("a dropped STEP file opens the import form", !$("pjImportForm").hidden && $("pjImpName").value === "demo" && !$("pjImpMatRow").hidden && $("pjImpUnitsRow").hidden,
+    step("a dropped STEP file opens the import form (no material asked up front)", !$("pjImportForm").hidden && $("pjImpName").value === "demo" && !$("pjImpMatRow") && $("pjImpUnitsRow").hidden,
          $("pjImpFile").textContent);
     step("the folder defaults to the added folder", $("pjImpFolder").value === path.join(WORK, "projects"), $("pjImpFolder").value);
+    const matBtn = re => [...$("matActions").querySelectorAll("button")].find(b => re.test(b.textContent));
     click3($("pjImpGo"));
-    await sleep(100);
-    step("a STEP import needs a material first", /choose the material/.test($("toast").textContent));
-    click3($("pjImpMat"));
+    await until(() => !$("matModal").hidden, 120000, "the materials, one by one", $);
+    step("demo.step names no materials: one question for all its parts", /^\d+ parts have no material in the file/.test($("matBody").textContent.trim()) && /material 1 of 1/.test($("matStep").textContent),
+         $("matBody").textContent.trim().slice(0, 80));
+    click3(matBtn(/Choose a material/));
     await until(() => !$("picker").hidden, 10000, "picker", $);
-    step("the material picker offers NIST materials only (the new project has no others)", !/defined in file/.test($("pickList").textContent));
+    step("the material picker offers NIST materials only (the new project has no others), in kg/m³", !/defined in file/.test($("pickList").textContent) && /kg\/m³/.test($("pickList").textContent) && !/g\/cm³/.test($("pickList").textContent));
     $("pickInput").value = "G4_Al"; $("pickInput").dispatchEvent(new w.Event("input"));
     $("pickInput").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter" }));
-    step("material chosen", $("pjImpMat").textContent === "G4_Al", $("pjImpMat").textContent);
-    click3($("pjImpGo"));
     await until(() => !$("pjImpResult").hidden, 120000, "import", $);
     const res = $("pjImpResult").textContent.replace(/\s+/g, " ");
     const demoAcc = path.join(WORK, "projects", "demo", "demo.acc");
-    step("import: a new project with the file in cad/ and the measured accuracy", fs.existsSync(demoAcc) && fs.existsSync(path.join(WORK, "projects", "demo", "cad", "demo.step")) &&
-         /import cad\/demo\.step name=demo material=G4_Al tol=0\.01/.test(fs.readFileSync(demoAcc, "utf8")) && /worst deviation\s*[\d.]+ mm/.test(res) && /parts\s*\d+/.test(res), res.slice(0, 200));
+    step("import: a new project with the file in cad/, the chosen material and the measured accuracy", fs.existsSync(demoAcc) && fs.existsSync(path.join(WORK, "projects", "demo", "cad", "demo.step")) &&
+         /import cad\/demo\.step name=demo tol=0\.01 material=G4_Al/.test(fs.readFileSync(demoAcc, "utf8")) && /worst deviation\s*[\d.]+ mm/.test(res) && /parts\s*\d+/.test(res) && !/no material/.test(res), res.slice(0, 200));
+
+    // ---- a STEP file that names materials: each material type once, applied to all its parts (No: vacuum)
+    const mbuf = fs.readFileSync(path.join(WORK, "projects", "inputs", "mats.step"));
+    const mfile = new w.File([mbuf], "mats.step");
+    if (!mfile.arrayBuffer) mfile.arrayBuffer = async () => mbuf.buffer.slice(mbuf.byteOffset, mbuf.byteOffset + mbuf.length);
+    const mev = new w.Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(mev, "dataTransfer", { value: { types: ["Files"], files: [mfile] } });
+    $("pjDrop").dispatchEvent(mev);
+    click3($("pjImpGo"));
+    await until(() => !$("matModal").hidden, 120000, "the materials of mats.step", $);
+    const t1 = $("matBody").textContent.replace(/\s+/g, " ");
+    step("material 1 of 2: Aluminium, 2 parts, proposed G4_Al, densities in kg/m³", /material 1 of 2/.test($("matStep").textContent) && /Aluminium · 2699 kg\/m³ · 2 parts/.test(t1) &&
+         /Proposed: G4_Al \(2699 kg\/m³\)/.test(t1) && !/g\/cm/.test(t1), t1.slice(0, 160));
+    click3(matBtn(/^Use G4_Al for all 2 parts$/));
+    await until(() => /material 2 of 2/.test($("matStep").textContent), 10000, "next material", $);
+    step("then the next material: Copper, 1 part", /Copper · 8960 kg\/m³ · 1 part/.test($("matBody").textContent.replace(/\s+/g, " ")));
+    click3(matBtn(/^No: vacuum/));
+    await until(() => $("matModal").hidden && /mats\.acc/.test($("pjImpResult").textContent), 120000, "import of mats", $);
+    const matsAcc = fs.readFileSync(path.join(WORK, "projects", "mats", "mats.acc"), "utf8");
+    step("written: one line per material type (aluminium as G4_Al, copper refused: vacuum), no part left without one",
+         /\nimport cad\/mats\.step name=mats tol=0\.01\n  override mats\/\* cadmaterial=Aluminium material=G4_Al\n  override mats\/\* cadmaterial=Copper material=G4_Galactic\n/.test(matsAcc) &&
+         !/no material/.test($("pjImpResult").textContent), matsAcc.split("\n").filter(l => /import|override/.test(l)).join(" | "));
     await until(() => [...$("pjTable").querySelectorAll("tr.prow")].some(r => r.querySelector(".pname").textContent === "demo"), 10000, "listed", $);
     step("…and it is in the list", true);
     click3($("expGdml"));
@@ -292,6 +314,22 @@ const active = async () => (await (await fetch(BASE + "/api/projects")).json()).
     step("GDML export: the notes say what GDML does not carry", /not in GDML: fields/.test($("exports").textContent));
     step("GDML export: NIST materials written in full", /<material name="G4_Al" state="solid">/.test(gdml) && /<MEE unit="eV" value="166.0"\/>/.test(gdml) &&
          /NIST material\(s\) written in full/.test($("exports").textContent));
+
+    // ---- STEP export: each Geant4 material once, written as a CAD material for all its parts (or none)
+    $("expCadFmt").value = "step"; $("expCadFmt").dispatchEvent(new w.Event("change"));
+    click3($("expCad"));
+    await until(() => !$("matModal").hidden, 60000, "export materials", $);
+    const ex1 = $("matBody").textContent.replace(/\s+/g, " ");
+    step("STEP export asks material by material (CAD name proposed, density in kg/m³)", /In the STEP file, give these parts the material/.test(ex1) && /kg\/m³/.test(ex1) && $("matName"), ex1.slice(0, 120));
+    let answered = 0;
+    while (!$("matModal").hidden && answered < 20) {
+      const step_ = $("matStep").textContent;
+      click3(answered === 0 ? matBtn(/^No: no material/) : matBtn(/^Yes, for all/));
+      answered++;
+      await until(() => $("matModal").hidden || $("matStep").textContent !== step_, 10000, "next", $);
+    }
+    await until(() => /\.step/.test($("exports").textContent), 60000, "step export", $);
+    step("STEP export: the parts carry their CAD materials", /\d+ of \d+ parts written with a material name and density/.test($("exports").textContent), $("exports").textContent.slice(0, 160));
 
     // ---- GDML for ROOT: the tickbox next to the GDML button
     $("expGdmlRoot").checked = true; $("expGdmlRoot").dispatchEvent(new w.Event("change"));
@@ -326,7 +364,7 @@ const active = async () => (await (await fetch(BASE + "/api/projects")).json()).
     $("browsePath").value = path.join(WORK, "g4src"); click3($("browseGo"));
     await until(() => /model\.g4bl/.test($("browseList").textContent), 10000, "browse g4bl", $);
     click3($("browseList").querySelector('[data-file="model.g4bl"]')); click3($("browseOk"));
-    step("a .g4bl file from disk: no material asked", !$("pjImportForm").hidden && $("pjImpMatRow").hidden && $("pjImpName").value === "model" &&
+    step("a .g4bl file from disk: no material asked", !$("pjImportForm").hidden && !$("pjImpMatRow") && $("pjImpName").value === "model" &&
          /on disk/.test($("pjImpFile").textContent), $("pjImpFile").textContent);
     click3($("pjImpGo"));
     await until(() => /Converted from G4beamline/.test($("pjImpResult").textContent), 60000, "g4bl import", $);

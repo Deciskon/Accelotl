@@ -120,9 +120,9 @@ class Files(Base):
 
     def test_import_an_stl_file_as_a_project(self):
         stl = TET
-        with self.assertRaises(projects.ProjectError):        # STL carries no material
-            projects.import_project(self.d, "t", "tet.stl", io.BytesIO(stl), len(stl))
-        self.assertFalse(os.path.exists(os.path.join(self.d, "t")))
+        p0, _, _ = projects.import_project(self.d, "t0", "tet.stl", io.BytesIO(stl), len(stl))   # no material up front:
+        with open(p0) as fh:                                                                    # asked next, type by type
+            self.assertIn("import cad/tet.stl name=t0\n", fh.read())
         p, f, _ = projects.import_project(self.d, "t", "tet.stl", io.BytesIO(stl), len(stl), material="G4_Al", units="cm")
         with open(p) as fh:
             text = fh.read()
@@ -161,6 +161,20 @@ class Server(Base):
             server.project_action(app, {"action": "forget", "path": app.path})
         with self.assertRaises(ValueError):
             server.project_action(app, {"action": "open", "path": os.path.join(self.d, "none.acc")})
+
+    def test_import_asks_the_material_types_then_writes_them_once(self):
+        a = write(os.path.join(self.d, "a", "a.acc"), MINI)
+        app = server.App(a, registry=self.reg)
+        r = server.import_project(app, {"folder": self.d, "name": "tet", "file": "tet.stl", "units": "cm"}, io.BytesIO(TET), len(TET))
+        self.assertEqual([(g["name"], g["count"]) for g in r["material_groups"]], [(None, 1)])   # STL: one question
+        self.assertTrue(any("no material" in e for e in r["errors"]))
+        done = server.project_action(app, {"action": "assign-materials", "path": r["path"],
+                                           "decisions": [{"name": None, "material": "G4_Cu", "define": None}]})
+        self.assertEqual(done["errors"], [])
+        with open(r["path"]) as f:
+            self.assertIn("import cad/tet.stl name=tet units=cm material=G4_Cu\n", f.read())
+        with self.assertRaises(ValueError):          # written directly only once, right after the import
+            server.project_action(app, {"action": "assign-materials", "path": r["path"], "decisions": []})
 
     def test_import_a_gdml_file_takes_its_world(self):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

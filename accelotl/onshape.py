@@ -241,35 +241,57 @@ COMPOSITIONS = {   # materials NIST does not have: elements by atom count (as `m
     "peek": "C:19,H:12,O:3",
     "abs": "C:15,H:17,N:1",
 }
-DENSITY_TOLERANCE = 0.02       # a NIST material is used as is if its density is within 2 % of Onshape's
+DENSITY_TOLERANCE = 0.02       # a NIST material is used as is if its density is within 2 % of the stated one
 
 
 def _ident(name):
     return re.sub(r"\W+", "_", name).strip("_")
 
 
-def propose_material(name, density, nist, user_materials=()):
-    """-> dict(material=, define=None|"material ... line", note=) or dict(material=None, note=) if unknown"""
+def _kg(d):
+    """a density (g/cm^3) as shown: kg/m^3"""
+    return f"{d * 1000:.6g} kg/m³"
+
+
+def propose_material(name, density, nist, user_materials=(), source="Onshape"):
+    """-> dict(material=, define=None|"material ... line", note=) or dict(material=None, note=) if unknown.
+    density in g/cm^3 (the notes show kg/m^3). source names where the material comes from ("Onshape", "the file").
+    Exact names first (a material of the .acc file; a NIST material by its Geant4 name or the name Accelotl gives it in
+    CAD files), then keywords (aluminium, stainless, ...), then known formulas (PEEK, ABS)."""
+    from .cadmaterials import nist_by_cad_name
     low = (name or "").lower()
     if not name:
-        return {"material": None, "note": "no material in Onshape"}
+        return {"material": None, "note": f"no material in {source}"}
+
+    def judged(g4, nd):
+        if density is None or nd is None or abs(density - nd) <= DENSITY_TOLERANCE * nd:
+            return {"material": g4, "note": f"{g4}" + (f" ({_kg(nd)}; {source}: {_kg(density)})" if density and nd else "")}
+        mine = _ident(name)
+        if mine == g4:
+            mine += "_" + f"{density * 1000:.0f}"
+        return {"material": mine, "define": f"material {mine} density={density:g} fractions={g4}:1",
+                "note": f"{g4}'s composition at {source}'s density {_kg(density)} ({g4}: {_kg(nd)})"}
+    own = next((m for m in user_materials if m.lower() == low.strip()), None)
+    if own is not None:
+        od = user_materials[own].get("density") if isinstance(user_materials, dict) else None
+        if density is None or od is None or abs(density - od) <= DENSITY_TOLERANCE * od:
+            return {"material": own, "note": f"{own}, defined in this file" + (f" ({_kg(od)})" if od else "")}
+    exact = nist_by_cad_name(name, nist)
+    if exact:
+        nd = nist.get(exact)
+        return judged(exact, nd.get("density") if isinstance(nd, dict) else nd)
     for keys, g4 in G4_BY_KEYWORD:
         if any(re.search(r"\b" + re.escape(k), low) for k in keys):
             nd = nist.get(g4)
-            nd = nd.get("density") if isinstance(nd, dict) else nd
-            if density is None or nd is None or abs(density - nd) <= DENSITY_TOLERANCE * nd:
-                return {"material": g4, "note": f"{g4}" + (f" ({nd:g} g/cm3; Onshape {density:g})" if density and nd else "")}
-            mine = _ident(name)
-            return {"material": mine, "define": f"material {mine} density={density:g} fractions={g4}:1",
-                    "note": f"{g4}'s composition at Onshape's density {density:g} g/cm3 ({g4}: {nd:g})"}
+            return judged(g4, nd.get("density") if isinstance(nd, dict) else nd)
     for k, comp in COMPOSITIONS.items():
         if re.search(r"\b" + k + r"\b", low):
             if density is None:
-                return {"material": None, "note": f"{name}: no density in Onshape"}
+                return {"material": None, "note": f"{name}: no density in {source}"}
             mine = _ident(name)
             return {"material": mine, "define": f"material {mine} density={density:g} elements={comp}",
-                    "note": f"defined from its formula at Onshape's density {density:g} g/cm3"}
-    return {"material": None, "note": f"{name}: no Geant4 material known for it (set one by hand)"}
+                    "note": f"its formula at {source}'s density {_kg(density)}"}
+    return {"material": None, "note": f"{name}: no Geant4 material known for it"}
 
 
 # --------------------------------------------------------------------------- reports for one import of a model

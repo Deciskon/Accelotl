@@ -285,7 +285,6 @@
               <div class="v" id="pjImpFile" style="margin:8px 0 6px;word-break:break-all"></div>
               <div class="field"><span>name</span><input type="text" id="pjImpName" spellcheck="false"></div>
               <div class="field"><span>folder</span><select id="pjImpFolder"></select></div>
-              <div class="field" id="pjImpMatRow"><span>material</span><button class="btn mat" id="pjImpMat" type="button">choose…</button></div>
               <div class="field" id="pjImpUnitsRow"><span>units</span><select id="pjImpUnits"><option>mm</option><option>cm</option><option>m</option><option value="inch">in</option></select></div>
               <div class="field" id="pjImpTolRow" title="the largest allowed distance between a mesh and the exact surface (measured for every part)"><span>tol (mm)</span><input type="text" id="pjImpTol" value="0.01" spellcheck="false"></div>
               <div class="actions" style="margin-top:8px"><button class="btn" id="pjImpCancel" type="button">Cancel</button><button class="btn primary" id="pjImpGo" type="button">Create project</button></div>
@@ -326,10 +325,17 @@
     <div class="v" id="dropReport" style="margin-top:8px;max-height:30vh;overflow:auto"></div>
     <div id="dropNew">
       <div class="field" style="margin-top:6px"><span>name</span><input type="text" id="dropName" spellcheck="false"></div>
-      <div class="field" style="margin-top:6px" id="dropMatRow"><span>material</span><button class="btn mat" id="dropMat" type="button">choose…</button></div>
       <div class="field" style="margin-top:6px" id="dropUnitsRow"><span>units</span><select id="dropUnits"><option>mm</option><option>cm</option><option>m</option><option value="inch">in</option></select></div>
     </div>
     <div class="row"><button class="btn" id="dropCancel" type="button">Cancel</button><button class="btn loud" id="dropOk" type="button">Propose (review in the code)</button></div>
+  </div>
+</div>
+<div class="modal" id="matModal" hidden role="dialog" aria-modal="true" aria-labelledby="matTitle">
+  <div class="box" style="width:min(580px, 94vw)">
+    <div class="eyebrow" id="matStep"></div>
+    <div class="label" id="matTitle"></div>
+    <div id="matBody"></div>
+    <div class="row" id="matActions"></div>
   </div>
 </div>
 <div class="modal" id="unsavedModal" hidden role="dialog" aria-modal="true" aria-labelledby="unsavedTitle">
