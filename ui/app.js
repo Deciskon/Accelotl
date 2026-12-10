@@ -28,9 +28,44 @@
     const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Accelotl-Token": TOKEN }, body: JSON.stringify(body) };
     const r = await fetch(path, opt);
     let data;
-    try { data = await r.json(); } catch (e) { data = { error: r.statusText }; }
+    try { data = await r.json(); } catch (e) {
+      if (r.ok) throw new Error(`the browser could not read the server's answer to ${path} (${e && e.message || e})`);
+      data = { error: r.statusText };
+    }
     if (!r.ok) { const e = new Error(data.error || r.statusText); e.status = r.status; throw e; }
     return data;
+  }
+  // the project's state; its meshes arrive as one binary block (a large model's meshes as JSON text are more than
+  // a browser can read), viewed as typed arrays that go to the GPU as they are
+  async function getState() {
+    const st = await api("/api/state?bin=1");
+    const sc = st.scene;
+    if (sc && sc.mesh_blob) {
+      // in 2 MB pieces, 6 at a time, each checked for its length and asked again if it arrived short (a large answer
+      // can be cut short on its way, e.g. through port forwarding, and a browser may not notice)
+      const total = sc.mesh_bytes, PART = 2 << 20, buf = new ArrayBuffer(total), all = new Uint8Array(buf);
+      const starts = []; for (let a = 0; a < total; a += PART) starts.push(a);
+      let done = 0, next = 0;
+      const one = async a => {
+        const b = Math.min(total, a + PART);
+        for (let tries = 1; ; tries++) {
+          let r = null, got = null;
+          try { r = await fetch(`/api/meshes?id=${sc.mesh_blob}&start=${a}&end=${b}`); if (r.ok) got = new Uint8Array(await r.arrayBuffer()); } catch (e) { got = null; }
+          if (got && got.length === b - a) { all.set(got, a); break; }
+          if ((r && r.status === 404) || tries >= 6)
+            throw new Error(`the meshes could not be loaded (bytes ${a}–${b}: ${r ? r.status + " " + r.statusText : "no answer"}${got ? `, ${got.length} bytes arrived` : ""}): reload the page`);
+        }
+        done += b - a;
+        if (!$("loading").hidden) $("loadingText").textContent = `loading the meshes… ${Math.round(100 * done / total)} % of ${(total / 1e6).toFixed(0)} MB`;
+      };
+      await Promise.all([0, 1, 2, 3, 4, 5].map(async () => { while (next < starts.length) await one(starts[next++]); }));
+      for (const s of Object.values(sc.solids)) if (s.bin_v !== undefined) {
+        s.vertices = new Float32Array(buf, s.bin_v, s.nv * 3); s.faces = new Uint32Array(buf, s.bin_f, s.nf * 3);
+        delete s.bin_v; delete s.bin_f;
+      }
+      delete sc.mesh_blob; delete sc.mesh_bytes;
+    }
+    return st;
   }
   let toastTimer = null;
   function toast(msg, err) {
@@ -2870,7 +2905,7 @@
     if (any) { toast("an imported CAD file changed on disk — see the Projects tab"); if (S.tab === "projects") renderCad(); }
   }
   async function reload() {
-    const st = await api("/api/state");
+    const st = await getState();
     S.text = S.saved = st.text; S.mtime = st.mtime; S.dirty = false; S.externalWarned = false;
     loadScene(st.scene); updateSaveBtn(); renderCode();
   }
@@ -2927,7 +2962,8 @@
   window.ACCELOTL_DEBUG = { S, V, MZ, J, F, E };      // for tests and the browser console
   async function start() {
     try {
-      const st = await api("/api/state");
+      $("loadingText").textContent = "loading the model…";
+      const st = await getState();
       S.path = st.path; S.config = st.config || {}; S.text = S.saved = st.text; S.mtime = st.mtime;
       $("filePath").textContent = st.path; document.title = `${st.scene.title} · Accelotl`;
       $("loadingText").textContent = `building ${st.scene.placements.length} parts…`;

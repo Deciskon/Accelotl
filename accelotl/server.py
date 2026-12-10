@@ -283,6 +283,29 @@ def job_status(app, with_tracks=False):
     return out
 
 
+def _scene_binary(app, scene):
+    """The scene with its mesh data moved out of the JSON into one binary block, served by GET /api/meshes?id=:
+    float32 vertices and uint32 faces, back to back (all 4-byte aligned); each mesh solid keeps its offsets (bin_v,
+    bin_f). A browser cannot read a scene of hundreds of MB as JSON (base64 text; Firefox gives up), while typed
+    arrays over one buffer go straight to the GPU. The last two blocks are kept (two pages may load at once)."""
+    import base64
+    parts, off, solids = [], 0, {}
+    for k, s in scene["solids"].items():
+        if "vertices_b64" in s and "faces_b64" in s:
+            v, f = base64.b64decode(s["vertices_b64"]), base64.b64decode(s["faces_b64"])
+            t = {kk: vv for kk, vv in s.items() if kk not in ("vertices_b64", "faces_b64")}
+            t["bin_v"], t["bin_f"] = off, off + len(v)
+            parts += [v, f]
+            off += len(v) + len(f)
+            solids[k] = t
+        else:
+            solids[k] = s
+    key = secrets.token_hex(8)
+    with app.lock:
+        app.mesh_blobs = (getattr(app, "mesh_blobs", []) + [(key, b"".join(parts))])[-2:]
+    return dict(scene, solids=solids, mesh_blob=key, mesh_bytes=off)
+
+
 def _scene_for(sc, have):
     """The scene without the solids the client already has (solid keys are content-addressed)."""
     have = set(have or ())
@@ -565,7 +588,8 @@ def make_handler(app):
                 body = json.dumps(body).encode()
             elif isinstance(body, str):
                 body = body.encode()
-            gz = len(body) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "") and not ctype.startswith("image/")
+            gz = (len(body) > 4096 and "gzip" in self.headers.get("Accept-Encoding", "") and not ctype.startswith("image/")
+                  and ctype != "application/octet-stream")
             if gz:
                 body = gzip.compress(body, 1)
             self.send_response(code)
@@ -601,10 +625,22 @@ def make_handler(app):
                     text, mtime = app.read()
                     m, sc = app.compile(text)
                     app.last_saved_model = m
-                    return self._send(200, {"path": app.path, "text": text, "mtime": mtime, "scene": _scene_for(sc, []),
+                    scene = _scene_for(sc, [])
+                    if parse_qs(u.query).get("bin") == ["1"]:
+                        scene = _scene_binary(app, scene)
+                    return self._send(200, {"path": app.path, "text": text, "mtime": mtime, "scene": scene,
                                             "config": {"accrun": bool(runner.accrun_path()),
                                                        "onshape_keys": bool(__import__("accelotl.onshape", fromlist=["x"]).credentials(app.config()))},
                                             "job": job_status(app)})
+                if u.path == "/api/meshes":
+                    key = parse_qs(u.query).get("id", [""])[0]
+                    blob = next((b for k, b in getattr(app, "mesh_blobs", []) if k == key), None)
+                    if blob is None:
+                        return self._err(404, "this mesh data is no longer kept: reload the page")
+                    q = parse_qs(u.query)            # a slice (start, end): large answers can arrive cut short through
+                    a = int(q.get("start", ["0"])[0])    # port forwarding, so the page asks for pieces and checks each
+                    b = int(q.get("end", [str(len(blob))])[0])
+                    return self._send(200, blob[max(0, a):min(len(blob), b)], "application/octet-stream")
                 if u.path == "/api/job":
                     if parse_qs(u.query).get("tracks") == ["run"]:          # back from a replay to the run
                         return self._send(200, run_tracks(app))

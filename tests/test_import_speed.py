@@ -328,6 +328,31 @@ class LargeImports(unittest.TestCase):
         self.assertEqual(imp["ntri"], sum(p.rep.get("ntri", 0) for p in m.placements if p.enabled and p.rep["mode"] == "mesh"))
         self.assertEqual([d_.message for d_ in m.diagnostics if "loft2" in d_.message], [])
 
+    def test_the_gui_gets_the_meshes_as_one_binary_block(self):
+        """a large model's meshes as JSON text are more than a browser can read: /api/state?bin=1 + /api/meshes"""
+        import base64
+        import threading
+        from accelotl import server
+        m, _ = compiler.compile_file(self.acc, None, compiler.CadCache(self.cache_dir("bin")))
+        scene = server._scene_for(compiler.scene(m, "t", self.acc), [])
+        app = type("App", (), {"lock": threading.RLock()})()
+        out = server._scene_binary(app, scene)
+        blob = dict(app.mesh_blobs)[out["mesh_blob"]]
+        self.assertEqual(out["mesh_bytes"], len(blob))           # the page fetches it in pieces and checks the total
+        n = 0
+        for k, s in scene["solids"].items():
+            t = out["solids"][k]
+            if "vertices_b64" not in s:
+                self.assertEqual(t, s)
+                continue
+            self.assertNotIn("vertices_b64", t)
+            self.assertEqual(t["bin_v"] % 4, 0)
+            self.assertEqual(blob[t["bin_v"]:t["bin_v"] + 12 * s["nv"]], base64.b64decode(s["vertices_b64"]))
+            self.assertEqual(blob[t["bin_f"]:t["bin_f"] + 12 * s["nf"]], base64.b64decode(s["faces_b64"]))
+            n += 1
+        self.assertGreater(n, 3)
+        self.assertEqual(out["placements"], scene["placements"])
+
 
 if __name__ == "__main__":
     unittest.main()
