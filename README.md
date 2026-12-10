@@ -48,6 +48,8 @@ Settings whose paths don't exist on the current machine are ignored, so one Acce
 
 `examples/demo/demo.acc` imports a small synthetic CAD assembly (`demo.step`) and adds primitives, detectors and a beam; `examples/minimal/minimal.acc` is the smallest complete simulation, with no CAD. The first CAD import meshes every solid; results are cached in `.accelotl/cache/` next to the `.acc` file, so later compiles take about a second.
 
+> **Never import particle tracks from CAD into `.acc`, or the other way round.** Some CAD models carry particle trajectories drawn as solid bodies; they are huge free-form solids, and meshing them can take hours and several GB of memory, so the conversion gets stuck. Delete them in the CAD model before exporting the STEP file. If a file already contains them, leave them out before its first opening: write the `.acc` file by hand with `override NAME/<their names> enabled=0` (the Projects tab's import meshes every part at once). See the manual, "Tutorial 2".
+
 **Opening the GUI.** `./acc gui` prints the address and opens it in **your default browser**: from WSL, Windows' default browser; in a VS Code terminal (also in a dev container), your normal browser through VS Code; on a Linux desktop, the one `xdg-open` uses; on macOS, the default. It never starts a browser that merely happens to be installed (inside WSL or a container that would often be one without working 3D graphics). If no browser opens, or you used `--no-browser`, **open http://127.0.0.1:8765 yourself** in Chrome, Edge or Firefox; the 3D view needs WebGL.
 
 ## The three tabs
