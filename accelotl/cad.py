@@ -203,6 +203,19 @@ def read_iges(path):
     return _read_xcaf(path, "iges")
 
 
+def _skipped_summary(skipped, show=20):
+    """ONE warning for all bodies of a file that are no closed solid (a large CAD file can have hundreds: PCB prints,
+    cosmetic thread surfaces, vendor parts drawn as surfaces), grouped by part name, the most frequent first"""
+    n = sum(skipped.values())
+    kinds = sorted(skipped.items(), key=lambda kv: (-kv[1], kv[0][0]))
+    listed = ", ".join(f"{name} ×{c}" + (" (empty)" if empty else "") for (name, empty), c in kinds[:show])
+    more = f", and {len(kinds) - show} more kinds of part" if len(kinds) > show else ""
+    one = n == 1
+    return (f"{n} {'body' if one else 'bodies'} of the file {'is' if one else 'are'} only surfaces, not closed solids, and "
+            f"{'was' if one else 'were'} left out (Geant4 simulates closed solids only; a surface has no volume, so "
+            f"only parts whose surfaces stand for real matter need fixing, in the CAD model): {listed}{more}")
+
+
 def _sew_solids(shape, tol=SEW_TOL):
     """faces -> the closed solids they form (sewn within tol) -> (solids, number of open shells left over)"""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid
@@ -285,7 +298,7 @@ def _read_xcaf(path, kind):
     from OCP.TDataStd import TDataStd_Name
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.Quantity import Quantity_Color
-    from OCP.TopAbs import TopAbs_SOLID, TopAbs_SHELL, TopAbs_FACE
+    from OCP.TopAbs import TopAbs_SOLID, TopAbs_FACE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TCollection import TCollection_AsciiString
@@ -377,8 +390,9 @@ def _read_xcaf(path, kind):
                     nloose[0] += 1
                     fe.Next()
                 return
-            what = "shells" if TopExp_Explorer(base, TopAbs_SHELL).More() else "faces" if TopExp_Explorer(base, TopAbs_FACE).More() else "nothing"
-            warnings.append(f"'{'/'.join(path) or leafname}' has no closed solid ({what}); skipped — Geant4 needs closed solids")
+            empty = not TopExp_Explorer(base, TopAbs_FACE).More()
+            name = leafname or (path[-1].split("~")[0] if path else "(unnamed)")
+            skipped[(name, empty)] = skipped.get((name, empty), 0) + 1      # reported together, at the end
             return
         key = entry(label)
         for k, sol in enumerate(found):
@@ -389,6 +403,7 @@ def _read_xcaf(path, kind):
             solids.append(CadSolid(p, leafname, sol.Located(TopLoc_Location()), T @ own @ sub_own,
                                    color, f"{key}#{k}", mat))
 
+    skipped = {}       # (part name, empty) -> bodies left out: surfaces only (or nothing), no closed solid
     free = Sequence_TDF_Label()
     tool.GetFreeShapes(free)
     top = set()
@@ -399,6 +414,8 @@ def _read_xcaf(path, kind):
             walk(lab, [], Transform(), None, top)
         else:
             walk(lab, [unique(top, _sanitize(name_of(lab)))], Transform(), None, None)
+    if skipped:
+        warnings.append(_skipped_summary(skipped))
     if mentions and not any(s_.material for s_ in solids):
         warnings.append("the file speaks of materials, but none could be read or matched to its parts "
                         "(an unusual way of writing them?): set the materials in Accelotl")

@@ -354,5 +354,45 @@ class LargeImports(unittest.TestCase):
         self.assertEqual(out["placements"], scene["placements"])
 
 
+@unittest.skipUnless(HAVE_OCP, "OpenCASCADE (OCP) not installed")
+class SurfaceBodies(unittest.TestCase):
+    def test_bodies_without_a_closed_solid_are_reported_together(self):
+        """surfaces only (PCB prints, open vendor models): left out, ONE warning for the file, grouped by part"""
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing
+        from OCP.gp import gp_Pln
+        from OCP.TopAbs import TopAbs_FACE
+        from OCP.TopExp import TopExp_Explorer
+        print_ = BRepBuilderAPI_MakeFace(gp_Pln(), 0.0, 3.0, 0.0, 2.0).Face()
+        box = cad.primitive_shape("box", {"size": [10, 10, 10]})
+        sew, e, k = BRepBuilderAPI_Sewing(1e-6), TopExp_Explorer(box, TopAbs_FACE), 0
+        while e.More():
+            if k:                                   # all faces but one: an open shell
+                sew.Add(e.Current())
+            k += 1
+            e.Next()
+        sew.Perform()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.step")
+            cad.write_step(path, [{"name": "print", "shape": print_, "transform": geom.Transform(t=(0, 0, 20.0 * i)), "color": None}
+                                  for i in range(3)] + [
+                {"name": "open_part", "shape": sew.SewedShape(), "transform": geom.Transform(t=(50, 0, 0)), "color": None},
+                {"name": "block", "shape": box, "transform": geom.Transform(t=(-50, 0, 0)), "color": None}])
+            solids, warns = cad.read_step(path)
+        self.assertEqual([s_.path[-1] for s_ in solids], ["block"])
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn("4 bodies of the file are only surfaces", warns[0])
+        self.assertIn("print ×3", warns[0])
+        self.assertIn("open_part ×1", warns[0])
+        self.assertLess(warns[0].index("print ×3"), warns[0].index("open_part ×1"))      # the most frequent first
+
+    def test_the_summary_lists_at_most_twenty_kinds(self):
+        w = cad._skipped_summary({(f"p{i}", False): i + 1 for i in range(25)} | {("void", True): 1})
+        self.assertIn("p24 ×25", w)
+        self.assertIn("and 6 more kinds of part", w)
+        self.assertNotIn("p0 ×", w)
+        self.assertIn("1 body of the file is", cad._skipped_summary({("x", True): 1}))
+        self.assertIn("x ×1 (empty)", cad._skipped_summary({("x", True): 1}))
+
+
 if __name__ == "__main__":
     unittest.main()
