@@ -25,6 +25,7 @@ UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 class App:
     def __init__(self, acc_path, params=None, registry=None):
         self.lock = threading.RLock()
+        self.state_lock, self.state_cache = threading.Lock(), None     # /api/state's scene JSON (see scene_json)
         self.token = secrets.token_hex(16)
         self.registry = registry or projects.Registry()
         self.proc = None
@@ -106,6 +107,21 @@ class App:
             while len(self.models) > 6:
                 self.models.pop(next(iter(self.models)))
             return m, sc
+
+    def scene_json(self, sc, binary):
+        """the scene of /api/state as JSON text, made once per compiled scene and kept: a large model's is tens of
+        MB (plus a binary mesh block of hundreds), and every page load building its own copies, several at once when
+        a page is reloaded while loading, ran a machine out of memory. One is built at a time."""
+        with self.state_lock:
+            c = self.state_cache
+            if c and c[0] is sc and c[1] == binary:
+                return c[2]
+            scene = _scene_for(sc, [])
+            if binary:
+                scene = _scene_binary(self, scene)
+            txt = json.dumps(scene)
+            self.state_cache = (sc, binary, txt)
+            return txt
 
     def _imports_unchanged(self, m):
         for imp in m.imports:
@@ -592,14 +608,17 @@ def make_handler(app):
                   and ctype != "application/octet-stream")
             if gz:
                 body = gzip.compress(body, 1)
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            if gz:
-                self.send_header("Content-Encoding", "gzip")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                if gz:
+                    self.send_header("Content-Encoding", "gzip")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass                          # the page went away (reloaded, closed) before the answer was sent
 
         def _err(self, code, msg):
             self._send(code, {"error": msg})
@@ -625,13 +644,12 @@ def make_handler(app):
                     text, mtime = app.read()
                     m, sc = app.compile(text)
                     app.last_saved_model = m
-                    scene = _scene_for(sc, [])
-                    if parse_qs(u.query).get("bin") == ["1"]:
-                        scene = _scene_binary(app, scene)
-                    return self._send(200, {"path": app.path, "text": text, "mtime": mtime, "scene": scene,
-                                            "config": {"accrun": bool(runner.accrun_path()),
-                                                       "onshape_keys": bool(__import__("accelotl.onshape", fromlist=["x"]).credentials(app.config()))},
-                                            "job": job_status(app)})
+                    scene = app.scene_json(sc, parse_qs(u.query).get("bin") == ["1"])
+                    config = {"accrun": bool(runner.accrun_path()),
+                              "onshape_keys": bool(__import__("accelotl.onshape", fromlist=["x"]).credentials(app.config()))}
+                    body = ('{"path": %s, "text": %s, "mtime": %s, "scene": %s, "config": %s, "job": %s}' % (
+                        json.dumps(app.path), json.dumps(text), json.dumps(mtime), scene, json.dumps(config), json.dumps(job_status(app))))
+                    return self._send(200, body)
                 if u.path == "/api/meshes":
                     key = parse_qs(u.query).get("id", [""])[0]
                     blob = next((b for k, b in getattr(app, "mesh_blobs", []) if k == key), None)

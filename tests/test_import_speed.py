@@ -258,7 +258,8 @@ class LargeImports(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ACCELOTL_MESH_WORKERS": "1"}):
             m1, s1 = scene_of(self.acc, compiler.CadCache(self.cache_dir("serial")))
         with mock.patch.dict(os.environ, {"ACCELOTL_MESH_WORKERS": "3"}), mock.patch.object(compiler, "PARALLEL_MIN", 2), \
-                mock.patch.object(meshpool, "run", counting):
+                mock.patch.object(meshpool, "run", counting), mock.patch.object(meshpool, "_meminfo_gb", return_value=100.0), \
+                mock.patch.object(meshpool, "max_workers", return_value=8):
             m2, s2 = scene_of(self.acc, compiler.CadCache(self.cache_dir("parallel")))
         self.assertEqual(used, [3])
         self.assertEqual(s1, s2)
@@ -277,7 +278,8 @@ class LargeImports(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ACCELOTL_MESH_WORKERS": "1"}):
             _, s1 = scene_of(self.acc, compiler.CadCache(self.cache_dir("serial2")))
         with mock.patch.dict(os.environ, {"ACCELOTL_MESH_WORKERS": "2"}), mock.patch.object(compiler, "PARALLEL_MIN", 2), \
-                mock.patch.object(cad, "mesh_result", dying):
+                mock.patch.object(cad, "mesh_result", dying), mock.patch.object(meshpool, "_meminfo_gb", return_value=100.0), \
+                mock.patch.object(meshpool, "max_workers", return_value=8):
             _, s2 = scene_of(self.acc, compiler.CadCache(self.cache_dir("dying")))
         self.assertEqual(s1, s2)
         self.assertEqual(cache_files(self.cache_dir("serial2")), cache_files(self.cache_dir("dying")))
@@ -352,6 +354,23 @@ class LargeImports(unittest.TestCase):
             n += 1
         self.assertGreater(n, 3)
         self.assertEqual(out["placements"], scene["placements"])
+
+    def test_the_page_data_is_made_once_per_model(self):
+        """a large model's page data (JSON + mesh block) is built once and shared by every page load; the mesh text
+        is shared by every compile of the model (each pending change in the GUI is one)"""
+        import threading
+        from accelotl import server
+        cache = compiler.CadCache(self.cache_dir("once"))
+        m1, _ = compiler.compile_file(self.acc, None, cache)
+        m2, _ = compiler.compile_file(self.acc, None, cache)
+        k = next(k for k, v in m1.solids.items() if "vertices_b64" in v)
+        self.assertIs(m1.solids[k]["vertices_b64"], m2.solids[k]["vertices_b64"])
+        sc = compiler.scene(m1, "t", self.acc)
+        app = type("App", (), {"lock": threading.RLock(), "state_lock": threading.Lock(), "state_cache": None})()
+        a = server.App.scene_json(app, sc, True)
+        self.assertIs(server.App.scene_json(app, sc, True), a)
+        self.assertEqual(len(app.mesh_blobs), 1)
+        self.assertEqual(json.loads(a)["mesh_blob"], app.mesh_blobs[0][0])
 
 
 @unittest.skipUnless(HAVE_OCP, "OpenCASCADE (OCP) not installed")

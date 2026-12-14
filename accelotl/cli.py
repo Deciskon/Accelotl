@@ -150,7 +150,10 @@ def main(argv=None):
             seed = a.seed if a.seed is not None else run_seed
         # Multi-Beam Mode draws the events of the run (all of them up to this job's last one, or up to the replayed one)
         need = a.event if a.event is not None else ((a.events if a.events is not None else (m.run or {}).get("events", 1000)) + a.event_offset)
-        pkg, _ = package.write_package(m, path, text, need_beam=not a.check, events=need, seed=seed)
+        try:
+            pkg, _ = package.write_package(m, path, text, need_beam=not a.check, events=need, seed=seed)
+        except ValueError as e:                  # errors in the file (listed above) or no beam: nothing to run
+            sys.exit(f"acc: {e}; nothing was run")
         if len(m.beams) > 1 and not a.check:
             mix = package.copy_mixture_map(pkg, dest or out)
             print(f"Multi-Beam Mode: {len(m.beams)} beams; the source of every event: {mix}")

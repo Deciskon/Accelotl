@@ -48,6 +48,12 @@ class CompileError(Exception):
 
 # --------------------------------------------------------------------------- CAD cache
 
+def _no_occt(what):
+    import sys
+    return (f"{what} needs OpenCASCADE, which this Python ({sys.executable}) does not have: run ./acc build, which "
+            "sets up ./.venv with it (or pip install cadquery-ocp-novtk into this Python)")
+
+
 class CadCache:
     """Keeps STEP/STL reads and meshes in memory and on disk (<dir>/.accelotl/cache)."""
 
@@ -70,7 +76,7 @@ class CadCache:
         digest = cad.file_digest(path)
         if fmt_ in ("step", "iges", "brep"):
             if not cad.ocp_available():
-                raise CompileError(f"{fmt_.upper()} import needs OpenCASCADE: pip install cadquery-ocp-novtk")
+                raise CompileError(_no_occt(f"{fmt_.upper()} import"))
             data, warns = {"step": cad.read_step, "iges": cad.read_iges, "brep": cad.read_brep}[fmt_](path)
             # each solid's own geometry, hashed as read (before meshing): the meshes of parts a CAD revision did
             # not change are found again in the cache, wherever the part now is
@@ -1250,7 +1256,7 @@ def _import_gdml(st, m, cache, overrides, diag, color_of, rel, path, iname, tol,
                                         "brep_volume": None, "mesh_volume": mesh.volume()}, None, None
             else:
                 if not cad.ocp_available():
-                    raise CompileError("GDML import needs OpenCASCADE for the display (pip install cadquery-ocp-novtk)")
+                    raise CompileError(_no_occt("GDML import (for the display)"))
                 sol = _LazySolid(node, key)
                 mesh, mrep, view = cache.mesh(key, sol, ptol, pang)
                 shape_fn = lambda sol=sol: sol.shape
@@ -1361,11 +1367,22 @@ def _bounds_centre(b):
     return [(b[i] + b[i + 3]) / 2 for i in range(3)]
 
 
+_MESH_TEXT = {}      # id(Mesh) -> (Mesh, vertices_b64, faces_b64), see _mesh_solid
+
+
 def _mesh_solid(mesh):
+    """a mesh for the scene. Its text form is made once per mesh: the GUI server compiles a model again for every
+    pending change, and the meshes come from the cache, so a large model's 300 MB of mesh text is not repeated per
+    compile (the Mesh is kept with it, so its id cannot be reused)."""
     import array
+    hit = _MESH_TEXT.get(id(mesh))
+    if hit is None or hit[0] is not mesh:
+        if len(_MESH_TEXT) > 200_000:
+            _MESH_TEXT.clear()
+        hit = _MESH_TEXT[id(mesh)] = (mesh, base64.b64encode(array.array("f", mesh.vertices).tobytes()).decode(),
+                                      base64.b64encode(mesh.faces.tobytes()).decode())
     return {"kind": "tessellated", "nv": len(mesh.vertices) // 3, "nf": len(mesh.faces) // 3,
-            "vertices_b64": base64.b64encode(array.array("f", mesh.vertices).tobytes()).decode(),
-            "faces_b64": base64.b64encode(mesh.faces.tobytes()).decode()}
+            "vertices_b64": hit[1], "faces_b64": hit[2]}
 
 
 # --------------------------------------------------------------------------- scene
